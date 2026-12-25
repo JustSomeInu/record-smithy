@@ -1397,10 +1397,10 @@ fn transport(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                 if !failed {
                     ui.label(mono(format!("{extras}{} · {} fps{quality}", app.format.label(), app.fps), 11.0, DIM));
                 }
-                if let Some(version) = app.newer.as_ref().filter(|_| idle && app.status.is_none()) {
-                    if ui.add(btn(&tf("Version {} is available", &[version]))).on_hover_text(t("Open the download page")).clicked() {
-                        crate::update::open_page("record-smithy", settings::suite_dir());
-                    }
+                if let Some(version) = app.newer.as_ref().filter(|_| idle && app.status.is_none())
+                    && ui.add(btn(&tf("Version {} is available", &[version]))).on_hover_text(t("Open the download page")).clicked()
+                {
+                    crate::update::open_page("record-smithy", settings::suite_dir());
                 }
                 if matches!(app.phase, Phase::Starting(_) | Phase::Finalizing(_)) {
                     ui.spinner();
