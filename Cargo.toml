@@ -1,6 +1,6 @@
 [package]
 name = "clip-forge"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Fast, lightweight screen, window and region recorder producing MP4 clips and GIFs"
