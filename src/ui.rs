@@ -17,6 +17,7 @@ use crate::encoder::{self, Crop, Edit, OutputFormat, Quality, SPEEDS, cover_filt
 use crate::draw::Mark;
 use crate::i18n::{self, key, message, num, t, tf};
 use crate::marks::View;
+use crate::shot::shot_panel;
 use crate::{recent, settings};
 
 pub const BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x10);
@@ -172,7 +173,7 @@ pub fn btn(text: &str) -> Painted {
 }
 
 /// The one thing to do next on a screen.
-fn primary_btn(text: &str) -> Painted {
+pub fn primary_btn(text: &str) -> Painted {
     let hover = accent().lerp_to_gamma(Color32::WHITE, 0.2);
     Painted::new(strong(text, accent_ink()), accent(), hover, accent())
 }
@@ -327,6 +328,11 @@ pub fn toolbar(app: &mut ClipForgeApp, ui: &mut Ui) {
             header(app, ui);
             separator(ui);
             Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
+                if matches!(app.phase, Phase::Shot(_) | Phase::ShotSaving(..)) {
+                    // Nothing of the recording panels matters now, and the picture needs the room.
+                    shot_panel(app, ui, &ctx);
+                    return;
+                }
                 let idle = app.is_idle() || matches!(app.phase, Phase::Review(_));
                 ui.columns(3, |cols| {
                     source_panel(app, &mut cols[0], idle);
@@ -400,7 +406,7 @@ fn saved_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context, path: s
                     app.saved = None;
                 }
                 send_button(app, ui, ctx, &path);
-                if ui.add(btn(t("Copy clip"))).on_hover_text(t(COPY_TIP)).clicked() {
+                if ui.add(btn(copy_label(&path))).on_hover_text(t(COPY_TIP)).clicked() {
                     app.copy_clip(ctx, path.clone());
                 }
                 if ui.add(btn(t("Folder"))).on_hover_text(t("Show in the file manager")).clicked() {
@@ -420,6 +426,12 @@ const COPY_TIP: &str = key("Copy the file, to paste it into a chat or a folder")
 fn clip_name(ui: &mut Ui, path: &std::path::Path, color: Color32) {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     ui.add(egui::Label::new(mono(name, 12.0, color)).truncate()).on_hover_text(path.display().to_string());
+}
+
+/// Screenshots are in the same list as clips.
+fn copy_label(path: &std::path::Path) -> &'static str {
+    let picture = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("jpg"));
+    if picture { t("Copy file") } else { t("Copy clip") }
 }
 
 fn is_mp4(path: &std::path::Path) -> bool {
@@ -565,8 +577,8 @@ fn header(app: &mut ClipForgeApp, ui: &mut Ui) {
 fn recent_clips(app: &mut ClipForgeApp, ui: &mut Ui) {
     let resp = ui
         .add_enabled(!app.recent.is_empty(), btn(t("Recent")))
-        .on_hover_text(t("Recently saved clips"))
-        .on_disabled_hover_text(t("No saved clips yet"));
+        .on_hover_text(t("Recently saved"))
+        .on_disabled_hover_text(t("Nothing saved yet"));
     if resp.clicked() {
         ui.data_mut(|d| d.remove::<usize>(egui::Id::unique("sending")));
         app.refresh_recent(ui.ctx());
@@ -576,7 +588,7 @@ fn recent_clips(app: &mut ClipForgeApp, ui: &mut Ui) {
         .show(|ui| {
             ui.set_width(620.0);
             ui.horizontal(|ui| {
-                ui.label(caps(t("Recent clips"), MUTED));
+                ui.label(caps(t("Recently saved"), MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(btn(t("Clear list"))).on_hover_text(t("The files are kept")).clicked() {
                         app.clear_recent();
@@ -620,7 +632,7 @@ fn recent_clips(app: &mut ClipForgeApp, ui: &mut Ui) {
                             } else if is_mp4(path) && ui.add(btn(t("Send to…"))).clicked() {
                                 ui.data_mut(|d| d.insert_temp(sending, i));
                             }
-                            if ui.add(btn(t("Copy clip"))).on_hover_text(t(COPY_TIP)).clicked() {
+                            if ui.add(btn(copy_label(path))).on_hover_text(t(COPY_TIP)).clicked() {
                                 app.copy_clip(&ctx, path.clone());
                                 ui.close();
                             }
@@ -702,7 +714,7 @@ fn source_panel(app: &mut ClipForgeApp, ui: &mut Ui, enabled: bool) {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(caps(t("Delay"), MUTED)).on_hover_text(t("Count down this many seconds after pressing Record."));
+            ui.label(caps(t("Delay"), MUTED)).on_hover_text(t("Count down this many seconds after pressing Record or Screenshot."));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let before = app.countdown;
@@ -1102,14 +1114,6 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(PREVIEW_SIZE, sense);
     let whole = View::fit(rect, picture);
-    let (view, scale) = (whole.rect, whole.scale);
-    // An area of the picture in view coordinates, and back.
-    let on_view = |c: Crop| {
-        let min = view.min + Vec2::new(c.x as f32, c.y as f32) * scale;
-        Rect::from_min_size(min, Vec2::new(c.width as f32, c.height as f32) * scale)
-    };
-    let to_picture = |p: Pos2| ((p - view.min) / scale).to_pos2();
-
     if let EditTool::Mark(shape) = review.tool {
         if enabled {
             review.marker.edit(ui, &resp, &mut review.edit.marks, shape, whole);
@@ -1117,108 +1121,130 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
         paint_picture(ui, review, rect, whole, enabled);
         return;
     }
-    let hiding = review.tool == EditTool::Hide;
-    // What a press at `pos` takes hold of, and which hidden area that is.
-    let hold = |review: &Review, pos: Pos2| -> (Option<usize>, CropPart) {
-        if !hiding {
-            return (None, grab_part(review.edit.crop.map(on_view), pos));
-        }
-        // The selected area first, then the ones on top.
-        let all = review.selected.into_iter().chain((0..review.edit.hidden.len()).rev());
-        all.filter_map(|i| Some((Some(i), grab_part(Some(on_view(*review.edit.hidden.get(i)?)), pos))))
-            .find(|(_, part)| *part != CropPart::New)
-            .unwrap_or((None, CropPart::New))
-    };
-
-    let id = resp.id.with("grab");
-    let pressed = ui.input(|i| i.pointer.press_origin());
-    if (resp.drag_started() || resp.clicked())
-        && let Some(from) = pressed.or(resp.interact_pointer_pos())
-    {
-        let (area, part) = hold(review, from);
-        let before = if hiding { area.map(|i| review.edit.hidden[i]) } else { review.edit.crop };
-        if hiding {
-            review.selected = area;
-        }
-        if resp.drag_started() {
-            ui.data_mut(|d| d.insert_temp(id, CropGrab { part, from, before }));
-        }
-    }
-    if resp.dragged()
-        && let (Some(pos), Some(grab)) = (resp.interact_pointer_pos(), ui.data(|d| d.get_temp::<CropGrab>(id)))
-    {
-        let area = grab.drag_to(to_picture(grab.from), to_picture(pos), picture);
-        if hiding {
-            let area = area.unwrap_or(Crop::full(picture));
-            match review.selected {
-                Some(i) => review.edit.hidden[i] = area,
-                None => {
-                    review.selected = Some(review.edit.hidden.len());
-                    review.edit.hidden.push(area);
-                }
-            }
-        } else {
-            review.edit.crop = area;
-        }
-    }
-    if enabled && let Some(pos) = resp.hover_pos() {
-        let part = match ui.data(|d| d.get_temp::<CropGrab>(id)) {
-            Some(grab) if resp.dragged() => grab.part,
-            _ => hold(review, pos).1,
-        };
-        ui.ctx().set_cursor_icon(part.cursor());
-    }
-    if !resp.dragged() && if hiding { review.edit.hidden.is_empty() } else { review.edit.crop.is_none() } {
-        resp.clone().on_hover_text(if hiding {
-            t("Drag over what nobody should see")
-        } else {
-            t("Drag to crop the picture")
-        });
-    }
-
+    let (crop, hidden) = (&mut review.edit.crop, &mut review.edit.hidden);
+    Areas { crop, hidden, selected: &mut review.selected, tool: review.tool }.edit(ui, &resp, whole, enabled);
     paint_picture(ui, review, rect, whole, false);
 }
 
 /// The frame as it will be saved, and what is being changed on it.
 fn paint_picture(ui: &Ui, review: &mut Review, rect: Rect, whole: View, marking: bool) {
-    let (view, scale) = (whole.rect, whole.scale);
-    let on_view = |c: Crop| {
-        let min = view.min + Vec2::new(c.x as f32, c.y as f32) * scale;
-        Rect::from_min_size(min, Vec2::new(c.width as f32, c.height as f32) * scale)
-    };
-    let hiding = review.tool == EditTool::Hide;
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::ZERO, BG);
     if let Some(t) = &review.preview.frame {
-        p.image(t.id(), view, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        p.image(t.id(), whole.rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
     // Half a frame of tolerance, as the times are rounded.
     let now = review.preview.time() + 0.5 / f64::from(review.clip.fps.max(1));
     let seen = |m: &Mark| m.when.is_none_or(|(from, to)| (from..to).contains(&now));
     review.marker.paint(p, &review.edit.marks, whole, marking, seen);
     p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, LINE_STRONG), egui::StrokeKind::Inside);
-    if let Some(kept) = review.edit.crop.map(on_view) {
-        for cut in [
-            view.with_max_y(kept.top()),
-            view.with_min_y(kept.bottom()),
-            Rect::from_x_y_ranges(view.left()..=kept.left(), kept.y_range()),
-            Rect::from_x_y_ranges(kept.right()..=view.right(), kept.y_range()),
-        ] {
-            p.rect_filled(cut, CornerRadius::ZERO, Color32::from_black_alpha(170));
+    let (crop, hidden) = (&mut review.edit.crop, &mut review.edit.hidden);
+    Areas { crop, hidden, selected: &mut review.selected, tool: review.tool }.paint(p, whole);
+}
+
+/// The parts of a picture that are kept or hidden, for clips and screenshots.
+pub struct Areas<'a> {
+    pub crop: &'a mut Option<Crop>,
+    pub hidden: &'a mut Vec<Crop>,
+    /// The hidden part last touched.
+    pub selected: &'a mut Option<usize>,
+    pub tool: EditTool,
+}
+
+impl Areas<'_> {
+    /// Let the pointer draw, move and resize them.
+    pub fn edit(&mut self, ui: &Ui, resp: &egui::Response, whole: View, enabled: bool) {
+        let (view, scale, picture) = (whole.rect, whole.scale, whole.picture);
+        let on_view = |c: Crop| whole.area(c);
+        let to_picture = |p: Pos2| ((p - view.min) / scale).to_pos2();
+
+        let hiding = self.tool == EditTool::Hide;
+        // What a press at `pos` takes hold of, and which hidden area that is.
+        let hold = |areas: &Self, pos: Pos2| -> (Option<usize>, CropPart) {
+            if !hiding {
+                return (None, grab_part(areas.crop.map(on_view), pos));
+            }
+            // The selected area first, then the ones on top.
+            let all = (*areas.selected).into_iter().chain((0..areas.hidden.len()).rev());
+            all.filter_map(|i| Some((Some(i), grab_part(Some(on_view(*areas.hidden.get(i)?)), pos))))
+                .find(|(_, part)| *part != CropPart::New)
+                .unwrap_or((None, CropPart::New))
+        };
+
+        let id = resp.id.with("grab");
+        let pressed = ui.input(|i| i.pointer.press_origin());
+        if (resp.drag_started() || resp.clicked())
+            && let Some(from) = pressed.or(resp.interact_pointer_pos())
+        {
+            let (area, part) = hold(self, from);
+            let before = if hiding { area.map(|i| self.hidden[i]) } else { *self.crop };
+            if hiding {
+                *self.selected = area;
+            }
+            if resp.drag_started() {
+                ui.data_mut(|d| d.insert_temp(id, CropGrab { part, from, before }));
+            }
         }
-        p.rect_stroke(kept, CornerRadius::ZERO, Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
-        if review.tool == EditTool::Crop {
-            handles(p, kept);
+        if resp.dragged()
+            && let (Some(pos), Some(grab)) = (resp.interact_pointer_pos(), ui.data(|d| d.get_temp::<CropGrab>(id)))
+        {
+            let area = grab.drag_to(to_picture(grab.from), to_picture(pos), picture);
+            if hiding {
+                let area = area.unwrap_or(Crop::full(picture));
+                match *self.selected {
+                    Some(i) => self.hidden[i] = area,
+                    None => {
+                        *self.selected = Some(self.hidden.len());
+                        self.hidden.push(area);
+                    }
+                }
+            } else {
+                *self.crop = area;
+            }
+        }
+        if enabled && let Some(pos) = resp.hover_pos() {
+            let part = match ui.data(|d| d.get_temp::<CropGrab>(id)) {
+                Some(grab) if resp.dragged() => grab.part,
+                _ => hold(self, pos).1,
+            };
+            ui.ctx().set_cursor_icon(part.cursor());
+        }
+        if !resp.dragged() && if hiding { self.hidden.is_empty() } else { self.crop.is_none() } {
+            resp.clone().on_hover_text(if hiding {
+                t("Drag over what nobody should see")
+            } else {
+                t("Drag to crop the picture")
+            });
         }
     }
-    // The frame already shows the areas as they will be saved; mark where they can be grabbed.
-    for (i, area) in review.edit.hidden.iter().enumerate().filter(|_| hiding) {
-        let area = on_view(*area);
-        let selected = review.selected == Some(i);
-        let color = if selected { TEXT } else { MUTED };
-        p.rect_stroke(area, CornerRadius::ZERO, Stroke::new(1.0, color), egui::StrokeKind::Inside);
-        if selected {
-            handles(p, area);
+
+    pub fn paint(&self, p: &egui::Painter, whole: View) {
+        let view = whole.rect;
+        let on_view = |c: Crop| whole.area(c);
+        let hiding = self.tool == EditTool::Hide;
+        if let Some(kept) = self.crop.map(on_view) {
+            for cut in [
+                view.with_max_y(kept.top()),
+                view.with_min_y(kept.bottom()),
+                Rect::from_x_y_ranges(view.left()..=kept.left(), kept.y_range()),
+                Rect::from_x_y_ranges(kept.right()..=view.right(), kept.y_range()),
+            ] {
+                p.rect_filled(cut, CornerRadius::ZERO, Color32::from_black_alpha(170));
+            }
+            p.rect_stroke(kept, CornerRadius::ZERO, Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
+            if self.tool == EditTool::Crop {
+                handles(p, kept);
+            }
+        }
+        // The frame already shows the areas as they will be saved; mark where they can be grabbed.
+        for (i, area) in self.hidden.iter().enumerate().filter(|_| hiding) {
+            let area = on_view(*area);
+            let selected = *self.selected == Some(i);
+            let color = if selected { TEXT } else { MUTED };
+            p.rect_stroke(area, CornerRadius::ZERO, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+            if selected {
+                handles(p, area);
+            }
         }
     }
 }
@@ -1320,7 +1346,7 @@ impl CropGrab {
 }
 
 /// Exact crop values, for when dragging is too coarse, and the way back to the whole picture.
-fn crop_row(ui: &mut Ui, crop: &mut Option<Crop>, picture: (u32, u32)) {
+pub fn crop_row(ui: &mut Ui, crop: &mut Option<Crop>, picture: (u32, u32)) {
     ui.horizontal(|ui| {
         row_label(ui, t("Crop"));
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1506,6 +1532,14 @@ fn transport(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
             if record.clicked() {
                 app.record();
             }
+            let blocker = app.shot_blocker();
+            let shot = ui
+                .add_enabled(blocker.is_none(), btn(t("Screenshot")))
+                .on_hover_text(t("Take a picture of the same source. This window moves out of the way."))
+                .on_disabled_hover_text(t(blocker.unwrap_or_default()));
+            if shot.clicked() {
+                app.shoot(ctx);
+            }
             let pause_label = if recording.is_some_and(|(_, p)| p) { t("Resume") } else { t("Pause") };
             if ui.add_enabled(recording.is_some(), btn(pause_label)).clicked() {
                 app.toggle_pause();
@@ -1558,8 +1592,8 @@ fn transport(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                 };
                 let extras = advanced::active(app);
                 let failed = app.status.as_ref().is_some_and(|s| s.kind == StatusKind::Error);
-                // An error needs the room to be read.
-                if !failed {
+                // An error needs the room to be read, and a screenshot has nothing to do with it.
+                if !failed && !matches!(app.phase, Phase::Shot(_) | Phase::ShotSaving(..)) {
                     ui.label(mono(format!("{extras}{} · {} fps{quality}", app.format.label(), app.fps), 11.0, DIM));
                 }
                 if let Some(version) = app.newer.as_ref().filter(|_| idle && app.status.is_none())

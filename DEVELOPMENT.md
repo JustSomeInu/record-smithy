@@ -22,6 +22,7 @@ A fast, lightweight, cross-platform (Windows, macOS, Linux) screen, window, and 
    - **Format Selector**: `MP4` (default) and `GIF`.
    - **`Delay` Selector**: `Off` (default), `3s`, `5s` or `10s` between pressing `Record` and the first frame; `Stop` reads `Cancel` meanwhile.
    - **Transport Controls**: `Record`, `Pause / Resume`, `Stop`, elapsed timer (`MM:SS`), and an optional quick start/end trim bar before saving.
+   - **`Screenshot`** (`src/shot.rs`): beside `Record`, for the same source, after the same `Delay`. The window is minimized for the shot and brought back; on Wayland an app cannot do the latter, so it stays. The editor takes the place of the panels and shares `draw`, `marks::Marker`, `ui::Areas` and `Undo` with the clip editor. `ShotEdit::apply` makes the finished picture on a worker; hidden parts are block averages (`draw::hide`), never the pixels themselves. Saved pictures are in `Recent`; `When finished` is only for clips.
    - **`Recent` Button**: header popover with the last saved clips (`Open`, `Copy clip`, `Send to`, `Folder`, `Clear list`); it never deletes files (`src/recent.rs`). The same buttons appear in the `Saved` panel after saving.
    - **`Copy clip`**: the file itself goes on the clipboard (`src/clipboard.rs`). On Linux the app has to keep answering for it, so it is served by a thread until something else is copied.
    - **`Send to`**: only MP4 files this app saved, only to Cut Smithy and Shrink Smithy, only when installed. `src/suite.rs` is shared unchanged by all apps of the suite; do not edit it here.
@@ -31,7 +32,7 @@ A fast, lightweight, cross-platform (Windows, macOS, Linux) screen, window, and 
    - **`Undo`** (`src/undo.rs`): remembers whole `Edit` states, one per finished drag.
 
 4. **Advanced (`Simple | Advanced` switch in the header, `src/advanced.rs`):** Simple stays "choose what to capture and press Record". New options belong in Advanced and are off by default.
-   - **`Hotkeys`** (`src/hotkeys.rs`): start/stop and pause. While off, nothing is registered and no thread listens. Wayland goes through the GlobalShortcuts portal.
+   - **`Hotkeys`** (`src/hotkeys.rs`): start/stop and pause, and a screenshot with a switch of its own. While off, nothing is registered and no thread listens. Wayland goes through the GlobalShortcuts portal.
    - **`Mouse clicks`** (`src/clicks.rs`): rings drawn into the frames by the capture thread. Polls only the mouse buttons and the pointer position, only while recording and only when on. Never watch the keyboard. Unavailable on Wayland.
    - **`Camera`** (`src/camera.rs`): read through `ffmpeg`, opened for a recording and released after it, never on when the app starts. A camera problem must never stop or spoil a recording.
    - **`Hide`**: `Edit::hidden` areas are pixelated and blurred, or filled, before crop and scaling; the preview uses the same `encoder::cover_filter`.

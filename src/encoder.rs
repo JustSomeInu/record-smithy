@@ -172,11 +172,16 @@ pub enum Cover {
     Solid,
 }
 
+/// Side of the blocks that hide things in a picture `height` pixels tall: larger than a line of text,
+/// whatever the size of the recording.
+pub fn cover_cell(height: u32) -> u32 {
+    (height / 20).max(32)
+}
+
 /// Filters that hide `boxes` in a picture `height` pixels tall for good; empty or ending in a
 /// comma. They work on the recorded picture, before any crop or scaling.
 pub fn cover_filter(boxes: &[Crop], cover: Cover, height: u32) -> String {
-    // Larger than a line of text, whatever the size of the recording.
-    let cell = (height / 20).max(32);
+    let cell = cover_cell(height);
     let cover_one = |(i, b): (usize, &Crop)| {
         let Crop { x, y, width: w, height: h } = *b;
         if cover == Cover::Solid {

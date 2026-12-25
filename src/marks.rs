@@ -4,6 +4,7 @@
 use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, Id, Layout, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use crate::draw::{self, COLORS, Kind, Mark, Point, Size};
+use crate::encoder::Crop;
 use crate::i18n::t;
 use crate::ui::{BG, CONTROL_H, CropPart, LINE_STRONG, MUTED, TEXT, btn, caps, grab_part, handles, segmented};
 
@@ -76,6 +77,12 @@ impl View {
         let size = Vec2::new(picture.0.max(1) as f32, picture.1.max(1) as f32);
         let scale = (space.width() / size.x).min(space.height() / size.y);
         Self { rect: Rect::from_center_size(space.center(), size * scale), scale, picture }
+    }
+
+    /// Where a part of the picture is on the screen.
+    pub fn area(&self, c: Crop) -> Rect {
+        let min = self.on_screen((c.x as f32, c.y as f32));
+        Rect::from_min_size(min, Vec2::new(c.width as f32, c.height as f32) * self.scale)
     }
 
     fn on_screen(&self, p: Point) -> Pos2 {

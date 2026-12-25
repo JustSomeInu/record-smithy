@@ -11,6 +11,9 @@
   zero-size helper windows are filtered out). Resizing the window mid-recording never corrupts the
   stream: frames are padded or scaled to the size locked at the start.
 - **Region**: full-screen drag-to-select overlay.
+- **Screenshot**: takes a picture of the same monitor, window or region. The window moves out of the way for
+  it (not on Wayland, where it can be minimized during the **Delay**). Then add arrows, boxes and text, hide
+  something for good, crop, and save as PNG or JPEG or copy the picture.
 - **Mic** toggle with a live RMS level meter and input device picker, plus **Sys Audio** for desktop
   audio (loopback on Windows and macOS, the PulseAudio/PipeWire monitor source on Linux). Both
   tracks are mixed into the MP4.
@@ -30,7 +33,7 @@
   crop or change the speed.
 - **Copy clip**: after saving, one click puts the file on the clipboard, ready to paste into a chat
   or a folder.
-- **Recent clips**: the last six saved clips, to open, copy or show in the file manager. The save
+- **Recent**: the last six saved clips and screenshots, to open, copy or show in the file manager. The save
   dialog starts in the folder used last.
 - **Send to**: with Cut Smithy or Shrink Smithy installed, a saved MP4 opens there with one click.
   Each app is offered once it has been started at least once.
@@ -60,7 +63,7 @@ The **Simple | Advanced** switch in the header adds a row of options. All of the
 - **Camera**: shows a webcam in a corner of the recording, in three sizes. The camera is only on while
   recording. If it is missing or fails, the recording goes on without it.
 - **Hotkeys**: start, stop, pause and resume while another app is in front, with keys of your choice
-  (Ctrl+Alt+R and Ctrl+Alt+P at first). On Wayland the desktop has to support global shortcuts, and
+  (Ctrl+Alt+R and Ctrl+Alt+P at first), and take a screenshot if that is switched on too (Ctrl+Alt+S). On Wayland the desktop has to support global shortcuts, and
   it may choose other keys. While this is off, nothing is registered.
 - **Hide**: in the edit panel, drag over what nobody should see. The area is blurred beyond recovery or
   filled with black for the whole clip.

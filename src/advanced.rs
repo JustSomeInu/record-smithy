@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, ComboBox, Layout, RichText, Ui};
 use crate::app::{ClipForgeApp, EditTool, Phase, Review};
 use crate::camera::{CameraSize, Corner};
 use crate::clicks;
-use crate::encoder::Cover;
+use crate::encoder::{Cover, Crop};
 use crate::hotkeys::{Action, Combo};
 use crate::i18n::{self, Language, message, t, tf};
 use crate::marks::Shape;
@@ -162,14 +162,29 @@ fn hotkey_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
         if !app.options.hotkeys {
             return;
         }
-        for (action, name) in [(Action::Record, t("Start / stop")), (Action::Pause, t("Pause"))] {
+        for (action, name) in [(Action::Record, t("Start / stop")), (Action::Pause, t("Pause")), (Action::Shot, t("Screenshot"))] {
             ui.horizontal(|ui| {
-                ui.label(caps(name, MUTED));
+                if action == Action::Shot {
+                    let on = app.options.shot_hotkey;
+                    let tip = t("Take a screenshot with the keyboard");
+                    if ui.add(toggle_btn(on, name)).on_hover_text(tip).clicked() {
+                        app.options.shot_hotkey = !on;
+                        app.picking_keys = None;
+                        app.save_options();
+                        app.apply_hotkeys(ctx);
+                    }
+                    if !app.options.shot_hotkey {
+                        return;
+                    }
+                } else {
+                    ui.label(caps(name, MUTED));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let picking = app.picking_keys == Some(action);
                     let combo = match action {
                         Action::Record => &app.options.record_keys,
                         Action::Pause => &app.options.pause_keys,
+                        Action::Shot => &app.options.shot_keys,
                     };
                     let label = if picking { t("Press keys…").to_string() } else { combo.label() };
                     let pick = ui.add(btn(&label)).on_hover_text(t("Click, then press the new keys. Esc keeps the old ones."));
@@ -209,6 +224,7 @@ fn pick_keys(app: &mut ClipForgeApp, ctx: &egui::Context) {
             match action {
                 Action::Record => app.options.record_keys = combo,
                 Action::Pause => app.options.pause_keys = combo,
+                Action::Shot => app.options.shot_keys = combo,
             }
             app.save_options();
         }
@@ -265,26 +281,31 @@ pub fn hide_row(review: &mut Review, ui: &mut Ui) {
             ui.add(egui::Label::new(mono(note, 11.0, DIM)).truncate());
             return;
         }
-        if review.tool != EditTool::Hide && review.edit.hidden.is_empty() {
-            return;
+        if review.tool == EditTool::Hide || !review.edit.hidden.is_empty() {
+            cover_row(ui, &mut review.edit.hidden, &mut review.edit.cover, &mut review.selected, true);
         }
-        ui.label(caps(t("With"), MUTED));
-        segmented(ui, &mut review.edit.cover, &[(Cover::Blur, t("Blur")), (Cover::Solid, t("Black"))], true);
-        let some = review.selected.filter(|i| *i < review.edit.hidden.len());
-        let remove = ui.add_enabled(some.is_some(), btn(t("Remove"))).on_hover_text(t("Show the selected area again"));
-        if remove.clicked()
-            && let Some(i) = some
-        {
-            review.edit.hidden.remove(i);
-            review.selected = review.edit.hidden.len().checked_sub(1);
-        }
-        let hint = match review.edit.hidden.len() {
-            0 => t("Drag over what nobody should see").to_string(),
-            1 => t("1 area hidden in the whole clip").to_string(),
-            n => tf("{} areas hidden in the whole clip", &[&n]),
-        };
-        ui.add(egui::Label::new(mono(hint, 11.0, DIM)).truncate());
     });
+}
+
+/// How the hidden areas look, and the button that takes one away.
+pub fn cover_row(ui: &mut Ui, hidden: &mut Vec<Crop>, cover: &mut Cover, selected: &mut Option<usize>, clip: bool) {
+    ui.label(caps(t("With"), MUTED));
+    segmented(ui, cover, &[(Cover::Blur, t("Blur")), (Cover::Solid, t("Black"))], true);
+    let some = selected.filter(|i| *i < hidden.len());
+    let remove = ui.add_enabled(some.is_some(), btn(t("Remove"))).on_hover_text(t("Show the selected area again"));
+    if remove.clicked()
+        && let Some(i) = some
+    {
+        hidden.remove(i);
+        *selected = hidden.len().checked_sub(1);
+    }
+    let hint = match hidden.len() {
+        0 => t("Drag over what nobody should see").to_string(),
+        _ if !clip => String::new(),
+        1 => t("1 area hidden in the whole clip").to_string(),
+        n => tf("{} areas hidden in the whole clip", &[&n]),
+    };
+    ui.add(egui::Label::new(mono(hint, 11.0, DIM)).truncate());
 }
 
 /// Look, text and time of the marks. Takes the place of the rows next to the preview meanwhile, so

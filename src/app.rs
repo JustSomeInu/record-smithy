@@ -31,6 +31,7 @@ use crate::marks::{Marker, Shape};
 use crate::preview::Preview;
 use crate::settings::Options;
 use crate::undo::Undo;
+use crate::shot::{Shot, Taken};
 use crate::{clipboard, ffmpeg, recent, report, settings, suite, ui};
 
 /// This app's name among the apps of the suite, and the ones it hands clips to.
@@ -152,12 +153,17 @@ pub struct Finalized {
 
 pub enum Phase {
     Idle,
-    /// Waiting until the deadline before recording starts.
+    /// Waiting until the deadline before recording starts or the screenshot is taken.
     Countdown(Instant),
     Starting(Receiver<Result<Prepared>>),
     Recording(Box<Recording>),
     Finalizing(Receiver<Finalized>),
     Review(Review),
+    /// Taking a screenshot, with this window out of the way.
+    Shooting(Receiver<Result<Taken>>),
+    Shot(Box<Shot>),
+    /// Like `Exporting`, for a screenshot.
+    ShotSaving(Box<Shot>, Receiver<Result<Option<PathBuf>>>),
     /// Save dialog and export in progress. `Ok(None)` means the dialog was cancelled.
     Exporting(Review, Receiver<Result<Option<PathBuf>>>),
 }
@@ -197,6 +203,8 @@ pub struct ClipForgeApp {
     pub quality: Quality,
     /// Seconds to wait between pressing Record and capturing; `0` starts right away.
     pub countdown: u32,
+    /// What the running countdown leads to is a screenshot.
+    shot_next: bool,
     pub ffmpeg: Result<PathBuf, String>,
 
     /// Saved clips, newest first.
@@ -280,6 +288,7 @@ impl ClipForgeApp {
             fps: 30,
             quality: settings::load_quality().unwrap_or_default(),
             countdown: settings::load_countdown().unwrap_or_default(),
+            shot_next: false,
             ffmpeg,
             recent,
             recent_sizes: Vec::new(),
@@ -363,6 +372,15 @@ impl ClipForgeApp {
         if self.mic_on && self.mic_rx.is_some() {
             return Some(key("microphone starting"));
         }
+        self.source_blocker()
+    }
+
+    /// Why no screenshot can be taken, if so. It needs neither ffmpeg nor the microphone.
+    pub fn shot_blocker(&self) -> Option<&'static str> {
+        if self.is_idle() { self.source_blocker() } else { Some(key("busy")) }
+    }
+
+    fn source_blocker(&self) -> Option<&'static str> {
         match self.mode {
             CaptureMode::Monitor if self.monitor_id.is_none() => Some(key("no monitor selected")),
             CaptureMode::Window if self.window_id.is_none() => Some(key("no window selected")),
@@ -519,7 +537,11 @@ impl ClipForgeApp {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Countdown(at) => {
                 if Instant::now() >= at {
-                    self.start_recording();
+                    if self.shot_next {
+                        self.take_shot(ctx);
+                    } else {
+                        self.start_recording();
+                    }
                 } else {
                     self.phase = Phase::Countdown(at);
                 }
@@ -594,6 +616,42 @@ impl ClipForgeApp {
                 Err(TryRecvError::Empty) => self.phase = Phase::Exporting(review, rx),
                 Err(TryRecvError::Disconnected) => {
                     self.phase = Phase::Review(review);
+                    self.error("export failed");
+                }
+            },
+            Phase::Shooting(rx) => {
+                let taken = match rx.try_recv() {
+                    Ok(taken) => taken,
+                    Err(TryRecvError::Empty) => {
+                        self.phase = Phase::Shooting(rx);
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => Err(anyhow!("no picture was taken")),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match taken {
+                    Ok(taken) => {
+                        self.phase = Phase::Shot(Box::new(Shot::new(ctx, taken)));
+                        self.info("Edit, then save or copy");
+                    }
+                    Err(e) => self.error(e.context("Screenshot")),
+                }
+            }
+            Phase::ShotSaving(shot, rx) => match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.remember_clip(&path);
+                    self.ok("Saved");
+                    self.saved = Some(path);
+                }
+                Ok(Ok(None)) => self.phase = Phase::Shot(shot),
+                Ok(Err(e)) => {
+                    self.phase = Phase::Shot(shot);
+                    self.error(e.context("Save"));
+                }
+                Err(TryRecvError::Empty) => self.phase = Phase::ShotSaving(shot, rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.phase = Phase::Shot(shot);
                     self.error("export failed");
                 }
             },
@@ -677,7 +735,12 @@ impl ClipForgeApp {
         if !self.options.hotkeys || self.picking_keys.is_some() {
             return;
         }
-        match Hotkeys::register(ctx, &self.options.record_keys, &self.options.pause_keys) {
+        let o = &self.options;
+        let mut wanted = vec![(Action::Record, o.record_keys.clone()), (Action::Pause, o.pause_keys.clone())];
+        if o.shot_hotkey {
+            wanted.push((Action::Shot, o.shot_keys.clone()));
+        }
+        match Hotkeys::register(ctx, &wanted) {
             Ok(h) => self.hotkeys = Some(h),
             Err(e) => self.hotkey_note = Some(Err(e.to_string())),
         }
@@ -699,7 +762,11 @@ impl ClipForgeApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 (Action::Record, Phase::Review(_)) => self.info("Save or discard this clip first"),
+                (Action::Record | Action::Shot, Phase::Shot(_)) => self.info("Save or discard this screenshot first"),
                 (Action::Record, _) => {}
+                (Action::Shot, Phase::Idle) => self.shoot(ctx),
+                (Action::Shot, Phase::Countdown(_)) if self.shot_next => self.cancel_countdown(),
+                (Action::Shot, _) => {}
                 (Action::Pause, _) => self.toggle_pause(),
             }
         }
@@ -833,7 +900,8 @@ impl ClipForgeApp {
     pub fn copy_clip(&self, ctx: &egui::Context, path: PathBuf) {
         self.in_background(ctx, move || {
             clipboard::copy_file(&path)?;
-            Ok(t("Clip copied").into())
+            let clip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("gif"));
+            Ok(if clip { t("Clip copied") } else { t("File copied") }.into())
         });
     }
 
@@ -943,8 +1011,97 @@ impl ClipForgeApp {
             self.start_recording();
             return;
         }
+        self.count_down(false);
+    }
+
+    /// The Screenshot button: counts down like Record, then takes the picture.
+    pub fn shoot(&mut self, ctx: &egui::Context) {
+        if self.countdown == 0 || self.shot_blocker().is_some() {
+            self.take_shot(ctx);
+        } else {
+            self.count_down(true);
+        }
+    }
+
+    fn count_down(&mut self, shot: bool) {
+        self.shot_next = shot;
         self.phase = Phase::Countdown(Instant::now() + Duration::from_secs(self.countdown.into()));
         self.info("Get ready…");
+    }
+
+    fn take_shot(&mut self, ctx: &egui::Context) {
+        if let Some(why) = self.shot_blocker() {
+            self.error(format!("Screenshot: {why}"));
+            return;
+        }
+        let target = match self.target() {
+            Ok(t) => t,
+            Err(e) => return self.error(e),
+        };
+        self.saved = None;
+        // A Wayland compositor lets no app bring back its own minimized window, so there it stays.
+        let hide = !self.minimized && !crate::hotkeys::is_wayland();
+        if hide {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let (tx, rx) = bounded(1);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            if hide {
+                // Until the window has faded away; macOS takes the longest.
+                thread::sleep(Duration::from_millis(if cfg!(target_os = "macos") { 800 } else { 450 }));
+            }
+            let _ = tx.send(capture::take_picture(&target).map(Taken::new));
+            ctx.request_repaint();
+        });
+        self.phase = Phase::Shooting(rx);
+        self.info("Taking the picture…");
+    }
+
+    /// Put the edited screenshot on the clipboard. It stays open.
+    pub fn copy_shot(&self, ctx: &egui::Context) {
+        let Phase::Shot(shot) = &self.phase else { return };
+        let (taken, edit) = (shot.taken.clone(), shot.edit.clone());
+        self.in_background(ctx, move || {
+            clipboard::copy_image(&edit.apply(&taken))?;
+            Ok(t("Picture copied").into())
+        });
+    }
+
+    pub fn save_shot(&mut self, ctx: &egui::Context) {
+        let shot = match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Shot(shot) => shot,
+            other => {
+                self.phase = other;
+                return;
+            }
+        };
+        let (format, ext) = (shot.format, shot.format.extension());
+        let name = format!("screenshot-{}.{ext}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(t("Save screenshot"))
+            .set_file_name(&name)
+            .add_filter(format.label(), &[ext]);
+        if let Some(dir) = &self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let dialog = dialog.save_file();
+        let (taken, edit) = (shot.taken.clone(), shot.edit.clone());
+        let (tx, rx) = bounded(1);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = (|| {
+                let Some(handle) = block_on(dialog) else { return Ok(None) };
+                let path = with_extension(handle.path(), ext);
+                let picture = edit.apply(&taken);
+                write_then_rename(&path, |out| format.write(&picture, out))?;
+                Ok(Some(path))
+            })();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.phase = Phase::ShotSaving(shot, rx);
+        self.info(format!("Saving {}…", format.label()));
     }
 
     pub fn cancel_countdown(&mut self) {
@@ -1116,6 +1273,11 @@ impl ClipForgeApp {
     }
 
     pub fn discard(&mut self) {
+        if matches!(self.phase, Phase::Shot(_)) {
+            self.phase = Phase::Idle;
+            self.info("Discarded");
+            return;
+        }
         if let Some(r) = std::mem::replace(&mut self.phase, Phase::Idle).into_review() {
             thread::spawn(move || r.discard());
             self.info("Discarded");
@@ -1283,7 +1445,7 @@ impl eframe::App for ClipForgeApp {
         self.poll_hotkeys(ctx);
         self.poll_phase(ctx);
         self.poll_sleep(ctx);
-        if !matches!(self.phase, Phase::Idle | Phase::Review(_)) {
+        if !matches!(self.phase, Phase::Idle | Phase::Review(_) | Phase::Shot(_)) {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -1304,7 +1466,7 @@ impl eframe::App for ClipForgeApp {
             self.handle_overlay(action);
         }
 
-        let busy = !matches!(self.phase, Phase::Idle | Phase::Review(_));
+        let busy = !matches!(self.phase, Phase::Idle | Phase::Review(_) | Phase::Shot(_));
         if busy || self.mic_on || self.screenshot_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

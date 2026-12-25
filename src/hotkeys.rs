@@ -1,7 +1,7 @@
-//! Keys that start, stop and pause a recording while another app is in front.
+//! Keys that start, stop and pause a recording, or take a screenshot, while another app is in front.
 //!
 //! Off by default. Nothing is registered and no thread runs until the user switches them on, and
-//! switching them off undoes all of it. Only the two chosen combinations are ever reported to this
+//! switching them off undoes all of it. Only the chosen combinations are ever reported to this
 //! app. Windows, macOS and X11 register them with the system; on Wayland the desktop's shortcut
 //! service (XDG portal) does, and there the user confirms them in a system dialog.
 
@@ -20,6 +20,8 @@ pub enum Action {
     /// Start a recording, or stop the running one.
     Record,
     Pause,
+    /// Take a screenshot.
+    Shot,
 }
 
 /// True when windows of this app are shown by a Wayland compositor (the choice winit makes too).
@@ -48,6 +50,9 @@ impl Combo {
     }
     pub fn default_pause() -> Self {
         Self { key: Key::P, place: Key::P, ..Self::default_record() }
+    }
+    pub fn default_shot() -> Self {
+        Self { key: Key::S, place: Key::S, ..Self::default_record() }
     }
 
     /// From a key press. `None` when it would get in the way of normal typing.
@@ -158,23 +163,24 @@ enum Backend {
 
 impl Hotkeys {
     /// Must run on the GUI thread, whose event loop delivers the keys on Windows and macOS.
-    pub fn register(ctx: &egui::Context, record: &Combo, pause: &Combo) -> Result<Self> {
-        if (record.hotkey(), record) == (pause.hotkey(), pause) || record.hotkey() == pause.hotkey() {
-            bail!("Both hotkeys use the same keys");
+    pub fn register(ctx: &egui::Context, wanted: &[(Action, Combo)]) -> Result<Self> {
+        let twice = |i: usize| wanted[..i].iter().any(|(_, c)| c.hotkey() == wanted[i].1.hotkey());
+        if (0..wanted.len()).any(twice) {
+            bail!("Two hotkeys use the same keys");
         }
         let (tx, events) = unbounded();
         #[cfg(target_os = "linux")]
         {
             let (news_tx, news) = unbounded();
             let backend = if is_wayland() {
-                Backend::Portal(portal::Shortcuts::bind(ctx, record.trigger(), pause.trigger(), tx, news_tx))
+                Backend::Portal(portal::Shortcuts::bind(ctx, wanted.iter().map(|(a, c)| (*a, c.trigger())).collect(), tx, news_tx))
             } else {
-                Backend::Native(Native::register(ctx, record, pause, tx)?)
+                Backend::Native(Native::register(ctx, wanted, tx)?)
             };
             Ok(Self { _backend: backend, events, news })
         }
         #[cfg(not(target_os = "linux"))]
-        Ok(Self { _backend: Backend::Native(Native::register(ctx, record, pause, tx)?), events })
+        Ok(Self { _backend: Backend::Native(Native::register(ctx, wanted, tx)?), events })
     }
 
     pub fn pressed(&self) -> Option<Action> {
@@ -215,19 +221,19 @@ struct Native {
 }
 
 impl Native {
-    fn register(ctx: &egui::Context, record: &Combo, pause: &Combo, tx: Sender<Action>) -> Result<Self> {
+    fn register(ctx: &egui::Context, wanted: &[(Action, Combo)], tx: Sender<Action>) -> Result<Self> {
         handle_events_once();
         let manager = GlobalHotKeyManager::new().map_err(|_| anyhow!("This system does not allow hotkeys"))?;
         // Dropped on an error, which gives back what was registered so far.
         let mut this = Self { manager, keys: Vec::new() };
         let mut ids = Vec::new();
-        for (combo, action) in [(record, Action::Record), (pause, Action::Pause)] {
+        for (action, combo) in wanted {
             let key = combo.hotkey().ok_or_else(|| anyhow!("This key cannot be used"))?;
             if this.manager.register(key).is_err() {
                 bail!("{} is already taken by another app. Choose other keys.", combo.label());
             }
             this.keys.push(key);
-            ids.push((key.id(), action));
+            ids.push((key.id(), *action));
         }
         *TARGET.lock().unwrap() = Some(Target { ids, tx, ctx: ctx.clone() });
         Ok(this)
@@ -260,8 +266,14 @@ mod portal {
     use super::Action;
     use crate::app::block_on;
 
-    const RECORD: &str = "record";
-    const PAUSE: &str = "pause";
+    /// The name under which the desktop keeps the keys, and what it shows for them.
+    fn describe(action: Action) -> (&'static str, &'static str) {
+        match action {
+            Action::Record => ("record", crate::i18n::t("Start or stop recording")),
+            Action::Pause => ("pause", crate::i18n::t("Pause or resume recording")),
+            Action::Shot => ("screenshot", crate::i18n::t("Take a screenshot")),
+        }
+    }
 
     /// Shortcuts held by the desktop for as long as this lives.
     pub struct Shortcuts {
@@ -272,8 +284,7 @@ mod portal {
     impl Shortcuts {
         pub fn bind(
             ctx: &egui::Context,
-            record: String,
-            pause: String,
+            wanted: Vec<(Action, String)>,
             events: Sender<Action>,
             news: Sender<Result<String>>,
         ) -> Self {
@@ -282,7 +293,7 @@ mod portal {
             let thread = thread::Builder::new()
                 .name("hotkeys".into())
                 .spawn(move || {
-                    let done = block_on(run(&ctx, [&record, &pause], &events, &news, &end));
+                    let done = block_on(run(&ctx, &wanted, &events, &news, &end));
                     if let Err(e) = done {
                         let _ = news.send(Err(e));
                         ctx.request_repaint();
@@ -303,7 +314,7 @@ mod portal {
 
     async fn run(
         ctx: &egui::Context,
-        [record, pause]: [&str; 2],
+        wanted: &[(Action, String)],
         events: &Sender<Action>,
         news: &Sender<Result<String>>,
         stop: &AtomicBool,
@@ -312,10 +323,11 @@ mod portal {
         let portal = GlobalShortcuts::new().await.map_err(missing)?;
         let session = portal.create_session(Default::default()).await.map_err(missing)?;
         let mut pressed = pin!(portal.receive_activated().await.map_err(missing)?);
-        let keys = [
-            NewShortcut::new(RECORD, crate::i18n::t("Start or stop recording")).preferred_trigger(record),
-            NewShortcut::new(PAUSE, crate::i18n::t("Pause or resume recording")).preferred_trigger(pause),
-        ];
+        let shortcut = |(action, trigger): &(Action, String)| {
+            let (id, name) = describe(*action);
+            NewShortcut::new(id, name).preferred_trigger(trigger.as_str())
+        };
+        let keys: Vec<NewShortcut> = wanted.iter().map(shortcut).collect();
         // May show a system dialog, so it can take as long as the user likes.
         let bound = async {
             let request = portal.bind_shortcuts(&session, &keys, None, Default::default()).await?;
@@ -346,12 +358,9 @@ mod portal {
             })
             .await;
             let Some(event) = next else { break };
-            let action = match event.shortcut_id() {
-                RECORD => Action::Record,
-                PAUSE => Action::Pause,
-                _ => continue,
-            };
-            let _ = events.send(action);
+            let action = wanted.iter().find(|(a, _)| describe(*a).0 == event.shortcut_id());
+            let Some((action, _)) = action else { continue };
+            let _ = events.send(*action);
             ctx.request_repaint();
         }
         let _ = session.close().await;
@@ -396,7 +405,8 @@ mod tests {
     #[test]
     fn the_same_keys_twice_are_refused() {
         let c = Combo::default_record();
-        assert!(Hotkeys::register(&egui::Context::default(), &c, &c).is_err());
+        let twice = [(Action::Record, c.clone()), (Action::Pause, Combo::default_pause()), (Action::Shot, c)];
+        assert!(Hotkeys::register(&egui::Context::default(), &twice).is_err());
         assert!(TARGET.lock().unwrap().is_none());
     }
 
@@ -411,6 +421,7 @@ mod tests {
         use x11rb::protocol::xtest::ConnectionExt as _;
         use x11rb::wrapper::ConnectionExt as _;
         let (record, pause) = (Combo::default_record(), Combo::default_pause());
+        let wanted = [(Action::Record, record.clone()), (Action::Pause, pause)];
         let ctx = egui::Context::default();
         let (conn, screen) = x11rb::connect(None).unwrap();
         let root = conn.setup().roots[screen].root;
@@ -429,7 +440,7 @@ mod tests {
             }
             conn.sync().unwrap();
         };
-        let hot = Hotkeys::register(&ctx, &record, &pause).unwrap();
+        let hot = Hotkeys::register(&ctx, &wanted).unwrap();
         press();
         assert_eq!(hot.events.recv_timeout(Duration::from_secs(2)), Ok(Action::Record));
 
@@ -439,7 +450,7 @@ mod tests {
         drop(hot);
         std::thread::sleep(Duration::from_millis(200));
         other.register(record.hotkey().unwrap()).expect("free again");
-        let taken = Hotkeys::register(&ctx, &record, &pause).err().unwrap().to_string();
+        let taken = Hotkeys::register(&ctx, &wanted).err().unwrap().to_string();
         assert!(taken.contains("already taken"), "{taken}");
     }
 }

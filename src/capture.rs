@@ -177,6 +177,15 @@ pub fn screenshot_monitor(id: u32) -> Result<RgbaImage> {
         .context("capturing monitor screenshot")
 }
 
+/// One picture of what would be recorded.
+pub fn take_picture(target: &CaptureTarget) -> Result<RgbaImage> {
+    let picture = Source::open(target)?.grab()?;
+    if picture.width() == 0 || picture.height() == 0 {
+        bail!("the picture is empty");
+    }
+    Ok(picture)
+}
+
 fn find_monitor(id: u32) -> Result<Monitor> {
     Monitor::all()?
         .into_iter()

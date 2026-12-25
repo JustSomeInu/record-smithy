@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use eframe::egui::epaint::FontColorTransferFunction;
 use eframe::egui::epaint::text::{FontDefinitions, Fonts, TextOptions};
 use eframe::egui::{Color32, FontId};
-use image::{Rgba, RgbaImage};
+use image::{Rgba, RgbaImage, imageops};
 
 /// A place in the picture, in pixels.
 pub type Point = (f32, f32);
@@ -130,7 +130,6 @@ pub fn sprite(mark: &Mark, picture: (u32, u32), scale: f32) -> Option<Sprite> {
 }
 
 /// Draw marks onto a picture, the last one on top.
-#[cfg(test)]
 pub fn draw(image: &mut RgbaImage, marks: &[Mark]) {
     let size = image.dimensions();
     for s in marks.iter().filter_map(|m| sprite(m, size, 1.0)) {
@@ -141,6 +140,42 @@ pub fn draw(image: &mut RgbaImage, marks: &[Mark]) {
             }
         }
     }
+}
+
+/// Hide a part of the picture for good. With `cell`, only the average colour of blocks of about that
+/// size is left, blurred; without it the part becomes black.
+pub fn hide(image: &mut RgbaImage, [x, y, w, h]: [u32; 4], cell: Option<f32>) {
+    let (x, y) = (x.min(image.width()), y.min(image.height()));
+    let (w, h) = (w.min(image.width() - x), h.min(image.height() - y));
+    if w == 0 || h == 0 {
+        return;
+    }
+    let Some(cell) = cell.map(|c| c.max(1.0)) else {
+        let black = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]));
+        imageops::replace(image, &black, x.into(), y.into());
+        return;
+    };
+    let cells = |side: u32| ((side as f32 / cell).round() as u32).clamp(1, side);
+    let (columns, rows) = (cells(w), cells(h));
+    // Only the averages go on from here; the pixels themselves are not looked at again.
+    let mut sums = vec![[0u64; 5]; (columns * rows) as usize];
+    let block = |at: u32, side: u32, count: u32| (u64::from(at) * u64::from(count) / u64::from(side)) as u32;
+    for dy in 0..h {
+        for dx in 0..w {
+            let sum = &mut sums[(block(dy, h, rows) * columns + block(dx, w, columns)) as usize];
+            let p = image.get_pixel(x + dx, y + dy);
+            for (sum, v) in sum.iter_mut().zip(p.0) {
+                *sum += u64::from(v);
+            }
+            sum[4] += 1;
+        }
+    }
+    let part = RgbaImage::from_fn(w, h, |dx, dy| {
+        let [r, g, b, a, n] = sums[(block(dy, h, rows) * columns + block(dx, w, columns)) as usize];
+        Rgba([r, g, b, a].map(|v| (v / n.max(1)) as u8))
+    });
+    let part = imageops::fast_blur(&part, cell * 0.3);
+    imageops::replace(image, &part, x.into(), y.into());
 }
 
 /// Put `top` over `under`; neither is multiplied with its alpha.
@@ -355,6 +390,31 @@ mod tests {
             let (full, small) = (ends(1.0), ends(0.25));
             assert!(full.iter().zip(small).all(|(a, b)| (a - b).abs() <= 8.0), "{full:?} {small:?}");
         }
+    }
+
+    /// Pictures that differ only in what is hidden come out the same.
+    #[test]
+    fn what_is_hidden_cannot_be_told_apart() {
+        let area = [40, 30, 200, 90];
+        let inside = |x: u32, y: u32| (40..240).contains(&x) && (30..120).contains(&y);
+        let picture = |secret: u32| {
+            let mut p = RgbaImage::from_fn(300, 200, |x, y| match (inside(x, y), (x + secret) / 4 % 2) {
+                (true, 0) => Rgba([16, 16, 16, 255]),
+                (true, _) => Rgba([235, 235, 235, 255]),
+                _ => Rgba([40, 160, 90, 255]),
+            });
+            let open = p.clone();
+            hide(&mut p, area, Some(32.0));
+            assert!(p.enumerate_pixels().all(|(x, y, c)| inside(x, y) || c == open.get_pixel(x, y)), "the rest stays");
+            p
+        };
+        let (a, b) = (picture(0), picture(4));
+        let most = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most.unwrap() <= 24, "{most:?}");
+        let mut black = a;
+        hide(&mut black, [250, 150, 999, 999], None);
+        assert_eq!((black.get_pixel(299, 199).0, black.get_pixel(249, 199).0), ([0, 0, 0, 255], [40, 160, 90, 255]));
+        hide(&mut black, [999, 0, 5, 5], Some(32.0));
     }
 
     #[test]

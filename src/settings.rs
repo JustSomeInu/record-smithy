@@ -101,6 +101,9 @@ pub struct Options {
     pub hotkeys: bool,
     pub record_keys: Combo,
     pub pause_keys: Combo,
+    /// The hotkey for screenshots has a switch of its own, below the one for all of them.
+    pub shot_hotkey: bool,
+    pub shot_keys: Combo,
     pub clicks: bool,
     /// Chosen camera; `None` takes the first one. Whether it is on is never remembered.
     pub camera: Option<String>,
@@ -121,6 +124,8 @@ impl Default for Options {
             hotkeys: false,
             record_keys: Combo::default_record(),
             pause_keys: Combo::default_pause(),
+            shot_hotkey: false,
+            shot_keys: Combo::default_shot(),
             clicks: false,
             camera: None,
             corner: Corner::default(),
@@ -145,6 +150,8 @@ impl Options {
                 "hotkeys" => o.hotkeys = on,
                 "record_keys" => o.record_keys = Combo::parse(value).unwrap_or(o.record_keys),
                 "pause_keys" => o.pause_keys = Combo::parse(value).unwrap_or(o.pause_keys),
+                "shot_hotkey" => o.shot_hotkey = on,
+                "shot_keys" => o.shot_keys = Combo::parse(value).unwrap_or(o.shot_keys),
                 "clicks" => o.clicks = on,
                 "camera" => o.camera = Some(value.to_string()).filter(|v| !v.is_empty()),
                 "corner" => o.corner = Corner::from_key(value).unwrap_or(o.corner),
@@ -167,6 +174,8 @@ impl Options {
             ("hotkeys", on(self.hotkeys)),
             ("record_keys", self.record_keys.key()),
             ("pause_keys", self.pause_keys.key()),
+            ("shot_hotkey", on(self.shot_hotkey)),
+            ("shot_keys", self.shot_keys.key()),
             ("clicks", on(self.clicks)),
             ("camera", self.camera.clone().unwrap_or_default().replace(['\n', '\r'], "")),
             ("corner", self.corner.key().to_string()),
@@ -213,7 +222,7 @@ mod tests {
     fn everything_optional_is_off_until_chosen() {
         let o = Options::parse("");
         assert_eq!(o, Options::default());
-        assert!(!(o.advanced || o.hotkeys || o.clicks || o.sound || o.open_folder));
+        assert!(!(o.advanced || o.hotkeys || o.shot_hotkey || o.clicks || o.sound || o.open_folder));
     }
 
     #[test]
@@ -224,6 +233,8 @@ mod tests {
             hotkeys: true,
             record_keys: Combo::parse("Ctrl+Shift+F9").unwrap(),
             pause_keys: Combo::parse("Alt+P").unwrap(),
+            shot_hotkey: true,
+            shot_keys: Combo::parse("F8").unwrap(),
             clicks: true,
             camera: Some("@device_pnp_\\\\?\\usb#vid=1".into()),
             corner: Corner::TopLeft,

@@ -20,6 +20,7 @@ mod preview;
 mod recent;
 mod report;
 mod settings;
+mod shot;
 #[allow(dead_code)] // this app only sends
 mod suite;
 mod ui;
