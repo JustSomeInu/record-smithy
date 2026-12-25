@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 TRIPLE="${TARGET_TRIPLE:-$(rustc -vV | sed -n 's/^host: //p')}"
 OUT="vendor/ffmpeg"
 DL="build/downloads"
-FFBUILDS="https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download"
+FFBUILDS="https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest"
 mkdir -p "$OUT" "$DL"
 echo "› target $TRIPLE"
 
