@@ -179,8 +179,8 @@ pub fn cover_filter(boxes: &[Crop], cover: Cover, height: u32) -> String {
             return format!("drawbox={x}:{y}:{w}:{h}:color=black:t=fill,");
         }
         let cells = |side: u32| ((side + cell / 2) / cell).max(1);
-        // Half the size of the colour planes is the most boxblur takes.
-        let radius = (cell / 3).min(w.min(h) / 4).max(1);
+        // boxblur takes less than half the size of the colour planes, which are half as large.
+        let radius = (cell / 3).min((w.min(h) / 2).saturating_sub(1) / 2);
         format!(
             "split[p{i}][b{i}];[b{i}]crop={w}:{h}:{x}:{y},scale={}:{}:flags=area,\
              scale={w}:{h}:flags=neighbor,boxblur={radius}:2[c{i}];[p{i}][c{i}]overlay={x}:{y},",
