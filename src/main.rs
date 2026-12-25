@@ -21,6 +21,7 @@ mod settings;
 #[allow(dead_code)] // this app only sends
 mod suite;
 mod ui;
+mod undo;
 mod update;
 
 use eframe::egui;

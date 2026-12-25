@@ -27,6 +27,8 @@ A fast, lightweight, cross-platform (Windows, macOS, Linux) screen, window, and 
    - **`Send to`**: only MP4 files this app saved, only to Cut Smithy and Shrink Smithy, only when installed. `src/suite.rs` is shared unchanged by all apps of the suite; do not edit it here.
    - **Clip Preview**: the trim panel shows the start or end frame being dragged, a filmstrip behind the trim bar, single-frame steps, and silent playback of the kept range (`Play`). Frames are decoded by `ffmpeg` on a worker thread (`src/preview.rs`).
    - **`Crop` and `Speed`**: in the same panel (`Edit`). Dragging on the preview crops (even pixel values, 16 px minimum); `Speed` is `0.5x`, `1x` (default), `1.5x`, `2x` or `4x`. `encoder::Edit` holds trim, crop and speed and builds the filters for MP4 and GIF; `atempo` keeps the sound in sync. An unedited clip is still stream-copied.
+   - **`Cut out a piece`**: `Edit::cuts` holds the pieces left out, sorted and without overlaps. `Edit::kept_frames` is the one source for picture, sound, length and estimate. Each kept part of a sound track is its own FFmpeg input, joined with `concat`.
+   - **`Undo`** (`src/undo.rs`): remembers whole `Edit` states, one per finished drag.
 
 4. **Advanced (`Simple | Advanced` switch in the header, `src/advanced.rs`):** Simple stays "choose what to capture and press Record". New options belong in Advanced and are off by default.
    - **`Hotkeys`** (`src/hotkeys.rs`): start/stop and pause. While off, nothing is registered and no thread listens. Wayland goes through the GlobalShortcuts portal.

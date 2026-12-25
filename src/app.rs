@@ -29,6 +29,7 @@ use crate::hotkeys::{Action, Hotkeys};
 use crate::i18n::{self, key, num, t, tf};
 use crate::preview::Preview;
 use crate::settings::Options;
+use crate::undo::Undo;
 use crate::{clipboard, ffmpeg, recent, report, settings, suite, ui};
 
 /// This app's name among the apps of the suite, and the ones it hands clips to.
@@ -120,6 +121,9 @@ pub struct Review {
     pub tool: EditTool,
     /// The hidden part last touched, as an index into `edit.hidden`.
     pub selected: Option<usize>,
+    /// The cut piece last touched, as an index into `edit.cuts`.
+    pub cut: Option<usize>,
+    pub history: Undo<Edit>,
 }
 
 impl Review {
@@ -553,10 +557,12 @@ impl ClipForgeApp {
                             let secs = clip.duration;
                             self.phase = Phase::Review(Review {
                                 clip,
+                                history: Undo::new(edit.clone()),
                                 edit,
                                 preview,
                                 tool: EditTool::default(),
                                 selected: None,
+                                cut: None,
                             });
                             match done.warning {
                                 Some(w) => self.error(w),
@@ -1121,6 +1127,11 @@ impl ClipForgeApp {
             self.error("Save: ffmpeg not found");
             return;
         };
+        if review.edit.kept(review.clip.fps).is_empty() {
+            self.phase = Phase::Review(review);
+            self.error("Save: everything is cut out");
+            return;
+        }
         let format = self.format;
         let ext = format.extension();
         let name = format!("clip-{}.{ext}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));

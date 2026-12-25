@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError, bounded};
 use eframe::egui;
 
-use crate::encoder::{RecordedClip, Trim};
+use crate::encoder::{RecordedClip, Trim, cut_filter};
 use crate::ffmpeg;
 
 /// Largest decoded preview frame, twice the size it is drawn at so it stays sharp on HiDPI.
@@ -24,7 +24,7 @@ const MAX_FPS: u32 = 30;
 enum Request {
     /// Show the frame at this time.
     Frame { at: f64, cover: String },
-    Play { run: u64, range: Trim, speed: f64, cover: String },
+    Play { run: u64, kept: Vec<Trim>, speed: f64, cover: String },
 }
 
 struct Picture {
@@ -117,10 +117,12 @@ impl Preview {
         changed
     }
 
-    pub fn play(&mut self, range: Trim, speed: f64) {
+    /// Play the `kept` parts one after the other.
+    pub fn play(&mut self, kept: Vec<Trim>, speed: f64) {
+        let Some(first) = kept.first() else { return };
         self.run += 1;
-        self.position = Some(range.start);
-        self.request(Request::Play { run: self.run, range, speed, cover: self.cover.clone() });
+        self.position = Some(first.start);
+        self.request(Request::Play { run: self.run, kept, speed, cover: self.cover.clone() });
     }
 
     pub fn is_playing(&self) -> bool {
@@ -215,7 +217,7 @@ impl<F: Fn(Event) -> bool> Worker<F> {
                         return;
                     }
                 }
-                Request::Play { run, range, speed, cover } => match self.play(run, range, speed, &cover) {
+                Request::Play { run, kept, speed, cover } => match self.play(run, &kept, speed, &cover) {
                     Ok(Playback::Ended) => {
                         if !(self.send)(Event::Ended { run }) {
                             return;
@@ -251,18 +253,18 @@ impl<F: Fn(Event) -> bool> Worker<F> {
         picture
     }
 
-    fn play(&self, run: u64, range: Trim, speed: f64, cover: &str) -> Result<Playback> {
+    fn play(&self, run: u64, kept: &[Trim], speed: f64, cover: &str) -> Result<Playback> {
         let size = fit_within((self.clip.width, self.clip.height), MAX_FRAME);
         let fps = self.clip.fps.clamp(1, MAX_FPS);
-        let mut child = self.spawn(play_args(&self.clip, range, speed, fps, size, cover))?;
-        let outcome = self.play_frames(&mut child, run, range, speed / f64::from(fps), size);
+        let mut child = self.spawn(play_args(&self.clip, kept, speed, fps, size, cover))?;
+        let outcome = self.play_frames(&mut child, run, kept, speed / f64::from(fps), size);
         let _ = child.kill();
         let _ = child.wait();
         Ok(outcome)
     }
 
-    /// `step` is how far every shown frame moves on in the clip.
-    fn play_frames(&self, child: &mut Child, run: u64, range: Trim, step: f64, size: (u32, u32)) -> Playback {
+    /// `step` is how far every shown frame moves on in the kept parts.
+    fn play_frames(&self, child: &mut Child, run: u64, kept: &[Trim], step: f64, size: (u32, u32)) -> Playback {
         let interval = Duration::from_secs(1) / self.clip.fps.clamp(1, MAX_FPS);
         let mut due: Option<Instant> = None;
         for i in 0u32.. {
@@ -278,7 +280,7 @@ impl<F: Fn(Event) -> bool> Worker<F> {
             // Checked after the wait, so the last frame stays up for its full interval too.
             let Ok(picture) = picture else { return Playback::Ended };
             due = Some(at + interval);
-            let at = (range.start + f64::from(i) * step).min(range.end);
+            let at = clip_time(kept, f64::from(i) * step);
             if !(self.send)(Event::Playing { run, at, picture }) {
                 return Playback::Closed;
             }
@@ -291,6 +293,18 @@ enum Playback {
     Ended,
     Interrupted(Request),
     Closed,
+}
+
+/// Where in the clip `secs` of playing the kept parts lead.
+fn clip_time(kept: &[Trim], mut secs: f64) -> f64 {
+    for part in kept {
+        // Half a thousandth less, as the times are sums of rounded ones.
+        if secs < part.len() - 5e-4 {
+            return part.start + secs;
+        }
+        secs = (secs - part.len()).max(0.0);
+    }
+    kept.last().map_or(0.0, |k| k.end)
 }
 
 fn read_picture(child: &mut Child, size: (u32, u32)) -> Result<Picture> {
@@ -331,16 +345,17 @@ fn frame_args(video: &Path, at: f64, fps: u32, (w, h): (u32, u32), cover: &str) 
 
 fn play_args(
     clip: &RecordedClip,
-    range: Trim,
+    kept: &[Trim],
     speed: f64,
     fps: u32,
     (w, h): (u32, u32),
     cover: &str,
 ) -> Vec<String> {
-    let mut a = seek_input(&clip.video, range.start, clip.fps);
-    let frames = ((range.end - range.start) * f64::from(fps) / speed).round().max(1.0) as u64;
+    let mut a = seek_input(&clip.video, kept.first().map_or(0.0, |k| k.start), clip.fps);
+    let cut = cut_filter(kept, clip.fps);
+    let frames = (kept.iter().map(|k| k.len()).sum::<f64>() * f64::from(fps) / speed).round().max(1.0) as u64;
     a.extend(["-frames:v".into(), frames.to_string()]);
-    a.extend(raw_output(format!("{cover}setpts=(PTS-STARTPTS)/{speed},fps={fps}:round=up,scale={w}:{h}")));
+    a.extend(raw_output(format!("{cut}{cover}setpts=(PTS-STARTPTS)/{speed},fps={fps}:round=up,scale={w}:{h}")));
     a
 }
 
@@ -433,18 +448,30 @@ mod tests {
         let (_open, requests) = bounded(1);
         let send = move |ev| tx.send(ev).is_ok();
         let w = Worker { ffmpeg: ff, clip: clip.clone(), requests, send };
-        let play = |speed| {
-            assert!(matches!(w.play(1, Trim { start: 0.2, end: 0.6 }, speed, ""), Ok(Playback::Ended)));
+        let play = |kept: Vec<Trim>, speed| {
+            assert!(matches!(w.play(1, &kept, speed, ""), Ok(Playback::Ended)));
             let frames = shown.try_iter().map(|ev| match ev {
                 Event::Playing { picture, .. } => (i32::from(picture.rgba[0]) + 4) / 8,
                 _ => panic!("unexpected event"),
             });
             frames.collect::<Vec<_>>()
         };
-        assert_eq!(play(1.0), (6..18).collect::<Vec<_>>());
-        assert_eq!(play(2.0), [6, 8, 10, 12, 14, 16]);
-        assert_eq!(play(0.5), (12..36).map(|i| i / 2).collect::<Vec<_>>());
+        let part = |a: u32, b: u32| Trim { start: f64::from(a) / 30.0, end: f64::from(b) / 30.0 };
+        let whole = || vec![part(6, 18)];
+        assert_eq!(play(whole(), 1.0), (6..18).collect::<Vec<_>>());
+        assert_eq!(play(whole(), 2.0), [6, 8, 10, 12, 14, 16]);
+        let pieces = || vec![part(6, 9), part(14, 16), part(20, 23)];
+        assert_eq!(play(pieces(), 1.0), [6, 7, 8, 14, 15, 20, 21, 22]);
+        assert_eq!(play(pieces(), 2.0), [6, 8, 15, 21]);
+        assert_eq!(play(whole(), 0.5), (12..36).map(|i| i / 2).collect::<Vec<_>>());
         clip.discard();
+    }
+
+    #[test]
+    fn the_position_jumps_over_what_is_cut_out() {
+        let kept = [Trim { start: 1.0, end: 2.0 }, Trim { start: 5.0, end: 6.0 }];
+        let at = |secs| (clip_time(&kept, secs) * 1000.0).round() / 1000.0;
+        assert_eq!([at(0.0), at(0.5), at(1.0), at(1.5), at(9.0)], [1.0, 1.5, 5.0, 5.5, 6.0]);
     }
 
     #[test]
@@ -459,7 +486,7 @@ mod tests {
             p.poll(&ctx);
             thread::sleep(Duration::from_millis(5));
         }
-        p.play(range, 1.0);
+        p.play(vec![range], 1.0);
         let mut seen = Vec::new();
         while !p.poll(&ctx) {
             assert!(Instant::now() < deadline, "playback never ended");
@@ -473,10 +500,10 @@ mod tests {
         assert!(*seen.last().unwrap() > 0.5, "stopped early: {seen:?}");
 
         // A new request interrupts playback, and closing mid-play does not hang.
-        p.play(Trim { start: 0.0, end: 1.0 }, 4.0);
+        p.play(vec![Trim { start: 0.0, end: 1.0 }], 4.0);
         p.show(0.5);
         assert!(!p.is_playing());
-        p.play(Trim { start: 0.0, end: 1.0 }, 1.0);
+        p.play(vec![Trim { start: 0.0, end: 1.0 }], 1.0);
         p.close();
         clip.discard();
     }

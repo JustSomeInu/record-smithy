@@ -37,6 +37,9 @@
 - **Clip preview**: after recording, the trim panel shows the clip itself, with a filmstrip behind
   the trim bar and the exact start or end frame while you drag. Step either end one frame at a time,
   or play the kept part (silent) before saving.
+- **Cut out a piece**: takes one or several pieces out of the middle. Drag the ends of a piece on the bar or
+  step them by one frame; **Restore** brings it back. Sound and picture stay in step, and the preview skips it.
+- **Undo** (Ctrl+Z, on macOS Cmd+Z) takes back every change made in the edit panel.
 - **Crop**: drag on the clip preview to keep only part of the picture, then move it or pull its edges
   and corners. Exact values can be typed in, and **Reset** brings back the whole picture.
 - **Speed**: save at 0.5x, 1x, 1.5x, 2x or 4x. The sound follows at its normal pitch. Crop and speed

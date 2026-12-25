@@ -109,6 +109,9 @@ impl Trim {
     pub fn set_end(&mut self, secs: f64, duration: f64) {
         self.end = secs.max(self.start + Self::min_len(duration)).min(duration);
     }
+    pub fn len(self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
     fn min_len(duration: f64) -> f64 {
         (1.0 / 30.0f64).min(duration)
     }
@@ -191,6 +194,21 @@ pub fn cover_filter(boxes: &[Crop], cover: Cover, height: u32) -> String {
     boxes.iter().enumerate().map(cover_one).collect()
 }
 
+/// Filter that lets only the `kept` frames through, without gaps; ends in a comma. The first frame
+/// it sees has to be the first one of `kept`. Empty when nothing is left out in between.
+pub fn cut_filter(kept: &[Trim], fps: u32) -> String {
+    if kept.len() < 2 {
+        return String::new();
+    }
+    let (first, _) = kept[0].frames(fps);
+    let part = |k: &Trim| {
+        let (a, b) = k.frames(fps);
+        format!("gte(n,{})*lt(n,{})", a - first, b - first)
+    };
+    let parts: Vec<String> = kept.iter().map(part).collect();
+    format!("select='{}',setpts=N/({fps}*TB),", parts.join("+"))
+}
+
 /// Playback speeds offered when saving.
 pub const SPEEDS: [f64; 5] = [0.5, 1.0, 1.5, 2.0, 4.0];
 
@@ -204,11 +222,79 @@ pub struct Edit {
     /// Parts of the recorded picture nobody may see, for the whole clip.
     pub hidden: Vec<Crop>,
     pub cover: Cover,
+    /// Pieces left out, in order and without overlaps; see [`add_cut`](Self::add_cut).
+    pub cuts: Vec<Trim>,
 }
 
 impl Edit {
     pub fn new(duration: f64) -> Self {
-        Self { trim: Trim { start: 0.0, end: duration }, crop: None, speed: 1.0, hidden: Vec::new(), cover: Cover::default() }
+        Self {
+            trim: Trim { start: 0.0, end: duration },
+            crop: None,
+            speed: 1.0,
+            hidden: Vec::new(),
+            cover: Cover::default(),
+            cuts: Vec::new(),
+        }
+    }
+
+    /// Cut a new piece out of the middle of the longest part that is kept. Returns its index, or
+    /// `None` when there is no room for one.
+    pub fn add_cut(&mut self, fps: u32) -> Option<usize> {
+        let frame = 1.0 / f64::from(fps.max(1));
+        let longest = self.kept(fps).into_iter().max_by(|a, b| a.len().total_cmp(&b.len()))?;
+        if longest.len() < frame * 2.5 {
+            return None;
+        }
+        let quarter = longest.len() / 4.0;
+        // On whole frames, so that the times shown are the ones that are cut at.
+        let on_frame = |secs: f64| (secs / frame).round() * frame;
+        let start = on_frame(longest.start + quarter).max(longest.start + frame);
+        let end = on_frame(longest.end - quarter).clamp(start + frame, longest.end);
+        let at = self.cuts.partition_point(|c| c.start < start);
+        self.cuts.insert(at, Trim { start, end });
+        Some(at)
+    }
+
+    /// Move one end of a piece. It stops at the piece's other end, the neighbours and the clip's ends.
+    pub fn move_cut(&mut self, index: usize, start: bool, secs: f64, duration: f64) {
+        let from = index.checked_sub(1).map_or(0.0, |i| self.cuts[i].end);
+        let to = self.cuts.get(index + 1).map_or(duration, |c| c.start);
+        let Some(cut) = self.cuts.get_mut(index) else { return };
+        if start {
+            cut.set_start(secs.max(from), duration);
+        } else {
+            cut.set_end(secs.min(to), duration);
+        }
+    }
+
+    /// Kept parts as frame numbers `[first, after the last)`; empty when everything is cut out.
+    fn kept_frames(&self, fps: u32) -> Vec<(u64, u64)> {
+        let (mut from, end) = self.trim.frames(fps);
+        let mut kept = Vec::new();
+        for cut in &self.cuts {
+            let (a, b) = cut.frames(fps);
+            if a > from {
+                kept.push((from, a.min(end)));
+            }
+            from = from.max(b);
+            if from >= end {
+                return kept;
+            }
+        }
+        kept.push((from, end));
+        kept
+    }
+
+    /// Kept parts in seconds, in order.
+    pub fn kept(&self, fps: u32) -> Vec<Trim> {
+        let secs = |frame: u64| frame as f64 / f64::from(fps.max(1));
+        self.kept_frames(fps).into_iter().map(|(a, b)| Trim { start: secs(a), end: secs(b) }).collect()
+    }
+
+    /// Seconds of the recording that are kept.
+    fn kept_secs(&self, fps: u32) -> f64 {
+        self.kept(fps).iter().map(|k| k.len()).sum()
     }
 
     /// True when the recorded video can be saved as it is.
@@ -217,6 +303,7 @@ impl Edit {
             && self.crop.is_none()
             && self.speed == 1.0
             && self.hidden.is_empty()
+            && self.cuts.is_empty()
     }
 
     /// Picture size after cropping.
@@ -225,8 +312,9 @@ impl Edit {
     }
 
     /// Length of the saved clip in seconds.
-    pub fn duration(&self) -> f64 {
-        (self.trim.end - self.trim.start).max(0.0) / self.speed
+    pub fn duration(&self, fps: u32) -> f64 {
+        let kept = if self.cuts.is_empty() { self.trim.len() } else { self.kept_secs(fps) };
+        kept / self.speed
     }
 
     /// Rough size of the MP4 this saves.
@@ -235,23 +323,22 @@ impl Edit {
         let area = f64::from(w) * f64::from(h) / (f64::from(clip.width) * f64::from(clip.height)).max(1.0);
         // Speeding up drops frames, slowing down only repeats them, which costs next to nothing.
         let video = clip.video_bytes as f64 * area / self.speed.max(1.0);
-        let kept = self.trim.end - self.trim.start;
-        let audio = estimate_mp4_bytes(0, 0.0, self.duration(), !clip.audio.is_empty());
+        let kept = self.duration(clip.fps) * self.speed;
+        let audio = estimate_mp4_bytes(0, 0.0, self.duration(clip.fps), !clip.audio.is_empty());
         estimate_mp4_bytes(video as u64, clip.duration, kept, false) + audio
     }
 
     /// Frames in the output at `fps`.
     fn frame_count(&self, clip: &RecordedClip, fps: u32) -> u64 {
-        let (start, end) = self.trim.frames(clip.fps);
-        let secs = (end - start) as f64 / f64::from(clip.fps) / self.speed;
+        let frames: u64 = self.kept_frames(clip.fps).iter().map(|(a, b)| b - a).sum();
+        let secs = frames as f64 / f64::from(clip.fps) / self.speed;
         ((secs * f64::from(fps)).round() as u64).max(1)
     }
 
     /// Seek to the first kept frame. Half a frame early, because FFmpeg starts at the first frame
     /// after the seek point and rounding must not make it skip the wanted one.
     fn video_seek(&self, clip: &RecordedClip) -> Vec<String> {
-        let (start, _) = self.trim.frames(clip.fps);
-        match start {
+        match self.kept_frames(clip.fps).first().map_or(0, |k| k.0) {
             0 => Vec::new(),
             n => vec![s("-ss"), format!("{:.4}", (n as f64 - 0.5) / f64::from(clip.fps))],
         }
@@ -262,7 +349,8 @@ impl Edit {
     fn video_filter(&self, clip: &RecordedClip, fps: u32) -> String {
         let crop = self.crop.map(|c| format!("crop={}:{}:{}:{},", c.width, c.height, c.x, c.y));
         format!(
-            "{}{}setpts=(PTS-STARTPTS)/{},fps={fps}:round=up,tpad=stop=-1:stop_mode=clone",
+            "{}{}{}setpts=(PTS-STARTPTS)/{},fps={fps}:round=up,tpad=stop=-1:stop_mode=clone",
+            cut_filter(&self.kept(clip.fps), clip.fps),
             cover_filter(&self.hidden, self.cover, clip.height),
             crop.unwrap_or_default(),
             self.speed
@@ -347,19 +435,34 @@ pub fn mux_args(clip: &RecordedClip, edit: &Edit, out: &Path) -> Vec<String> {
         a.extend(edit.video_seek(clip));
     }
     a.extend([s("-i"), clip.video.display().to_string()]);
+    // The exact times of the kept frames, so sound and picture are cut at the same places. Every
+    // kept part is an input of its own, which FFmpeg reads one after the other.
+    let kept = edit.kept_frames(clip.fps);
+    let trimmed = edit.trim.effective(clip.duration).is_some() || !edit.cuts.is_empty();
+    let secs = |frame: u64| frame as f64 / f64::from(clip.fps);
+    // `None` for silence: FFmpeg cannot seek past the end of a track that stopped early.
+    let mut inputs = Vec::new();
     for wav in audio {
-        if edit.trim.effective(clip.duration).is_some() {
-            // The exact times of the kept frames, so sound and picture are cut at the same place.
-            let (start, end) = edit.trim.frames(clip.fps);
-            let secs = |frame: u64| format!("{:.6}", frame as f64 / f64::from(clip.fps));
-            a.extend([s("-ss"), secs(start), s("-to"), secs(end)]);
+        let length = wav_secs(wav).filter(|_| kept.len() > 1).unwrap_or(f64::MAX);
+        for (start, end) in &kept {
+            if secs(*start) + 0.01 > length {
+                inputs.push(None);
+                continue;
+            }
+            inputs.push(Some(1 + inputs.iter().flatten().count()));
+            if trimmed {
+                a.extend([s("-ss"), format!("{:.6}", secs(*start)), s("-to"), format!("{:.6}", secs(*end))]);
+            }
+            a.extend([s("-i"), wav.display().to_string()]);
         }
-        a.extend([s("-i"), wav.display().to_string()]);
     }
     a.extend([s("-map"), s("0:v")]);
     let tempo = edit.audio_filter(clip);
     match audio.len() {
         0 => {}
+        _ if kept.len() > 1 => {
+            a.extend([s("-filter_complex"), joined_audio(&kept, clip.fps, &inputs, &tempo), s("-map"), s("[aout]")]);
+        }
         1 => {
             a.extend([s("-map"), s("1:a")]);
             if !tempo.is_empty() {
@@ -391,6 +494,33 @@ pub fn mux_args(clip: &RecordedClip, edit: &Edit, out: &Path) -> Vec<String> {
     }
     a.extend([s("-movflags"), s("+faststart"), out.display().to_string()]);
     a
+}
+
+fn wav_secs(path: &Path) -> Option<f64> {
+    let wav = hound::WavReader::open(path).ok()?;
+    Some(f64::from(wav.duration()) / f64::from(wav.spec().sample_rate.max(1)))
+}
+
+/// Joins the kept parts of every track and mixes the tracks. `inputs` holds the FFmpeg input for every
+/// part of the first track, then of the next; `None` is silence. Each part is brought to the exact length of
+/// its pictures, so that a track that ends early cannot shift what comes after it.
+fn joined_audio(kept: &[(u64, u64)], fps: u32, inputs: &[Option<usize>], tempo: &str) -> String {
+    let mut graph = String::new();
+    let tracks = inputs.len() / kept.len();
+    for (track, inputs) in inputs.chunks(kept.len()).enumerate() {
+        let mut parts = String::new();
+        for (i, ((start, end), input)) in kept.iter().zip(inputs).enumerate() {
+            let source = input.map_or(s("anullsrc=r=48000:cl=stereo"), |n| format!("[{n}:a]apad"));
+            let secs = (end - start) as f64 / f64::from(fps);
+            graph += &format!("{source},atrim=end={secs:.6}[p{track}_{i}];");
+            parts += &format!("[p{track}_{i}]");
+        }
+        graph += &format!("{parts}concat=n={}:v=0:a=1[t{track}];", kept.len());
+    }
+    let all: String = (0..tracks).map(|t| format!("[t{t}]")).collect();
+    let tempo = if tempo.is_empty() { "anull" } else { tempo };
+    let mix = if tracks > 1 { format!("amix=inputs={tracks}:duration=longest:normalize=0,") } else { String::new() };
+    format!("{graph}{all}{mix}{tempo}[aout]")
 }
 
 /// Output size for GIF export: width capped at [`GIF_MAX_WIDTH`], aspect preserved, even values.
@@ -683,7 +813,10 @@ mod tests {
         assert_eq!(Edit { crop, ..base.clone() }.estimate_bytes(&clip), 2_740_000);
         assert_eq!(Edit { speed: 2.0, ..base.clone() }.estimate_bytes(&clip), 5_120_000);
         assert_eq!(Edit { speed: 0.5, ..base.clone() }.estimate_bytes(&clip), 10_480_000);
-        assert_eq!(Edit { speed: 2.0, ..trimmed_edit(0.0, 5.0) }.duration(), 2.5);
+        assert_eq!(Edit { speed: 2.0, ..trimmed_edit(0.0, 5.0) }.duration(30), 2.5);
+        let cuts = vec![Trim { start: 2.0, end: 4.0 }, Trim { start: 5.0, end: 8.0 }];
+        let cut = Edit { cuts, ..base.clone() };
+        assert_eq!((cut.duration(30), cut.estimate_bytes(&clip)), (5.0, 5_120_000));
     }
 
     #[test]
@@ -923,6 +1056,150 @@ mod tests {
             }
             clip.discard();
         }
+    }
+
+    /// Records `frames` numbered frames into `dir` (skipped without ffmpeg).
+    fn numbered_clip(ff: &Path, dir: &Path, fps: u32, frames: u32) -> RecordedClip {
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        let video = dir.join("video.mp4");
+        let enc = spawn_live_encoder(ff.to_path_buf(), fps, Quality::High, video.clone(), Arc::default(), rx);
+        tx.send(CaptureEvent::Started { width: W, height: H }).unwrap();
+        for i in 0..frames {
+            tx.send(CaptureEvent::Frame(Arc::new(counter_frame(i)))).unwrap();
+        }
+        drop(tx);
+        enc.join().unwrap().unwrap();
+        let duration = f64::from(frames) / f64::from(fps);
+        RecordedClip { temp_dir: dir.into(), video, width: W, height: H, fps, duration, ..clip(&[], Quality::High) }
+    }
+
+    fn cut(first: u32, last: u32, fps: u32) -> Trim {
+        Trim { start: f64::from(first) / f64::from(fps), end: f64::from(last) / f64::from(fps) }
+    }
+
+    #[test]
+    fn cut_pieces_are_missing_from_every_format() {
+        let Ok(ff) = ffmpeg::locate() else { return };
+        for fps in [30, 60] {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = numbered_clip(&ff, dir.path(), fps, 90);
+            let crop = Crop { x: 32, y: 16, width: 130, height: 112 };
+            for (trim, cuts, kept) in [
+                ((0, 90), vec![(30, 50)], vec![(0, 30), (50, 90)]),
+                ((7, 81), vec![(20, 21), (40, 60)], vec![(7, 20), (21, 40), (60, 81)]),
+                // Pieces over the ends of the kept range, and outside of it.
+                ((20, 70), vec![(2, 5), (10, 30), (60, 80)], vec![(30, 60)]),
+            ] {
+                let kept: Vec<u32> = kept.into_iter().flat_map(|(a, b)| a..b).collect();
+                for (speed, crop) in [(1.0, None), (2.0, Some(crop)), (0.5, None)] {
+                    let edit = Edit {
+                        trim: cut(trim.0, trim.1, fps),
+                        cuts: cuts.iter().map(|(a, b)| cut(*a, *b, fps)).collect(),
+                        crop,
+                        speed,
+                        ..Edit::new(clip.duration)
+                    };
+                    let bit0 = if crop.is_some() { (40, 56) } else { (8, 8) };
+                    let expected = |out: u32| -> Vec<u32> {
+                        let step = f64::from(fps) * speed / f64::from(out);
+                        let n = (kept.len() as f64 / step).round() as usize;
+                        (0..n).map(|i| kept[((i as f64 * step) as usize).min(kept.len() - 1)]).collect()
+                    };
+                    let mp4 = dir.path().join("out.mp4");
+                    export_mp4(&ff, &clip, &edit, &mp4).unwrap();
+                    let got = counters(&ff, &mp4, edit.size(&clip), bit0);
+                    assert_eq!(got, expected(fps), "{fps} fps, {trim:?}, {cuts:?}, {speed}x");
+                    let secs = got.len() as f64 / f64::from(fps);
+                    assert!((edit.duration(fps) - secs).abs() < 0.02, "shown length");
+                    if speed == 2.0 {
+                        let gif = dir.path().join("out.gif");
+                        export_gif(&ff, &clip, &edit, &gif).unwrap();
+                        let (mut want, mut got) = (expected(30), counters(&ff, &gif, edit.size(&clip), bit0));
+                        want.dedup();
+                        got.dedup();
+                        assert_eq!(got, want, "gif, {fps} fps, {cuts:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Short tones mark three moments. After cutting between them they have to sit where the
+    /// pictures of those moments are, also when one of the tracks ends early.
+    #[test]
+    fn sound_stays_with_the_picture_over_cuts() {
+        const RATE: usize = 48_000;
+        let Ok(ff) = ffmpeg::locate() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = numbered_clip(&ff, dir.path(), 30, 180);
+        let track = |name: &str, tones: &[f64], secs: f64| {
+            let path = dir.path().join(name);
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: RATE as u32,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut wr = hound::WavWriter::create(&path, spec).unwrap();
+            for i in 0..(RATE as f64 * secs) as usize {
+                let at = i as f64 / RATE as f64;
+                let on = tones.iter().any(|t| (*t..t + 0.1).contains(&at));
+                let v = if on { (at * 1000.0 * std::f64::consts::TAU).sin() as f32 * 0.3 } else { 0.0 };
+                wr.write_sample(v).unwrap();
+                wr.write_sample(v).unwrap();
+            }
+            wr.finalize().unwrap();
+            path
+        };
+        let one = track("mic.wav", &[0.5, 2.5, 5.0], 6.0);
+        // Stops in the middle of the first kept part.
+        let short = track("system.wav", &[0.5], 0.7);
+        let cuts = vec![Trim { start: 1.0, end: 2.0 }, Trim { start: 3.0, end: 4.5 }];
+        for audio in [vec![one.clone()], vec![short, one]] {
+            let clip = RecordedClip { audio, ..clip.clone() };
+            for speed in [1.0, 2.0] {
+                let edit = Edit { cuts: cuts.clone(), speed, ..Edit::new(6.0) };
+                let out = dir.path().join("out.mp4");
+                export_mp4(&ff, &clip, &edit, &out).unwrap();
+                let mut cmd = ffmpeg::command(&ff);
+                cmd.args(["-v", "error", "-i"]).arg(&out);
+                let pcm = cmd.args(["-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"]).output().unwrap().stdout;
+                let loud: Vec<f64> = pcm
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| f32::from_le_bytes(**b).abs() > 0.1)
+                    .map(|(i, _)| i as f64 / RATE as f64)
+                    .collect();
+                let mut starts = vec![loud[0]];
+                starts.extend(loud.windows(2).filter(|w| w[1] - w[0] > 0.1).map(|w| w[1]));
+                let want = [0.5, 1.5, 2.5].map(|t| t / speed);
+                assert_eq!(starts.len(), 3, "{starts:?}");
+                assert!(starts.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.03), "{speed}x: {starts:?}");
+                let secs = pcm.len() as f64 / 4.0 / RATE as f64;
+                assert!((secs - 3.5 / speed).abs() < 0.05, "{speed}x: {secs} long");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_never_cross_or_touch_other_pieces() {
+        let mut e = Edit::new(9.0);
+        assert_eq!(e.add_cut(30), Some(0));
+        let first = e.cuts[0];
+        assert!(first.start > 2.0 && first.end < 7.0 && first.len() > 4.0, "{first:?}");
+        e.move_cut(0, false, 5.0, 9.0);
+        assert_eq!(e.add_cut(30), Some(1), "in the longer rest");
+        e.move_cut(0, false, 99.0, 9.0);
+        assert_eq!(e.cuts[0].end, e.cuts[1].start);
+        e.move_cut(1, true, 0.0, 9.0);
+        assert_eq!(e.cuts[1].start, e.cuts[0].end);
+        e.move_cut(1, false, 99.0, 9.0);
+        e.move_cut(0, true, -1.0, 9.0);
+        assert!(e.kept(30).is_empty(), "everything is gone");
+        assert_eq!(e.add_cut(30), None);
+        assert_eq!(Edit::new(1.0 / 30.0).add_cut(30), None, "a single frame");
     }
 
     /// A tone from 1.0 s to 1.5 s has to start and end where the picture says, at its own pitch.

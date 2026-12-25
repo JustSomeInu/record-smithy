@@ -13,7 +13,7 @@ use crate::app::{
 };
 use crate::app_audio::AudioApp;
 use crate::capture::{MonitorInfo, Region};
-use crate::encoder::{self, Crop, OutputFormat, Quality, SPEEDS, Trim, cover_filter};
+use crate::encoder::{self, Crop, Edit, OutputFormat, Quality, SPEEDS, cover_filter};
 use crate::i18n::{self, key, message, num, t, tf};
 use crate::{recent, settings};
 
@@ -868,11 +868,13 @@ fn output_panel(app: &mut ClipForgeApp, ui: &mut Ui, enabled: bool) {
     });
 }
 
-/// Which end of the kept range a trim control moved.
-#[derive(Clone, Copy, PartialEq)]
+/// Which end of the kept range, or of a piece that is cut out, a control moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum TrimEnd {
     Start,
     End,
+    CutStart(usize),
+    CutEnd(usize),
 }
 
 fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
@@ -881,11 +883,12 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
     let (Phase::Review(review) | Phase::Exporting(review, _)) = &mut app.phase else { return };
     if review.preview.poll(ctx) {
         // Played to the end: back to the first kept frame.
-        review.preview.show(review.edit.trim.start);
+        review.preview.show(first_kept(&review.edit, review.clip.fps));
     }
+    let fps = review.clip.fps;
     let duration = review.clip.duration;
     let frame = 1.0 / f64::from(review.clip.fps.max(1));
-    let note = Some(tf("{}s kept", &[&num(format!("{:.1}", (review.edit.trim.end - review.edit.trim.start).max(0.0)))]));
+    let note = Some(tf("{}s kept", &[&num(format!("{:.1}", review.edit.duration(fps) * review.edit.speed))]));
     let mut save = false;
     let mut discard = false;
     let mut moved = None;
@@ -912,7 +915,7 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                     }
                     crop_row(ui, &mut review.edit.crop, picture);
                     if speed_row(ui, &mut review.edit.speed) && review.preview.is_playing() {
-                        review.preview.play(review.edit.trim, review.edit.speed);
+                        review.preview.play(review.edit.kept(fps), review.edit.speed);
                     }
                 });
                 ui.horizontal(|ui| {
@@ -925,7 +928,7 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                         ui.label(mono(format!("~{}", fmt_size(bytes)), 15.0, TEXT))
                             .on_hover_text(t("Estimated size of the saved MP4"));
                     }
-                    let secs = fmt_precise(review.edit.duration());
+                    let secs = fmt_precise(review.edit.duration(fps));
                     ui.label(mono(format!("{w}×{h} · {secs}"), 12.0, MUTED))
                         .on_hover_text(t("Picture size and length of the saved clip"));
                 });
@@ -938,9 +941,9 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                             .on_hover_text(t("Play the kept part at the chosen speed, without sound"));
                         if play.clicked() {
                             if playing {
-                                review.preview.show(review.edit.trim.start);
+                                review.preview.show(first_kept(&review.edit, fps));
                             } else {
-                                review.preview.play(review.edit.trim, review.edit.speed);
+                                review.preview.play(review.edit.kept(fps), review.edit.speed);
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -959,28 +962,116 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
         ui.add_enabled_ui(!exporting, |ui| {
             let aspect = review.clip.width as f32 / review.clip.height.max(1) as f32;
             let playhead = review.preview.position;
-            let hit = trim_bar(ui, &mut review.edit.trim, duration, &review.preview.thumbs, aspect, playhead);
-            moved = moved.or(hit);
+            let thumbs = &review.preview.thumbs;
+            let hit = trim_bar(ui, &mut review.edit, &mut review.cut, duration, thumbs, aspect, playhead);
+            moved = moved.or(hit).or(cut_row(ui, review));
             if advanced {
                 advanced::hide_row(review, ui);
             }
         });
         let cover = cover_filter(&review.edit.hidden, review.edit.cover, review.clip.height);
         if review.preview.set_cover(cover) && review.preview.is_playing() {
-            review.preview.play(review.edit.trim, review.edit.speed);
+            review.preview.play(review.edit.kept(fps), review.edit.speed);
         }
         match moved {
             Some(TrimEnd::Start) => review.preview.show(review.edit.trim.start),
             // The end is exclusive: show the last frame that is kept.
             Some(TrimEnd::End) => review.preview.show((review.edit.trim.end - frame).max(review.edit.trim.start)),
+            // The frames that meet where the piece was.
+            Some(TrimEnd::CutStart(i)) => review.preview.show((review.edit.cuts[i].start - frame).max(0.0)),
+            Some(TrimEnd::CutEnd(i)) => review.preview.show(review.edit.cuts[i].end.min(duration - frame)),
             None => {}
         }
+        if undo_keys(ui) {
+            undo_edit(review);
+        }
+        review.history.note(&review.edit, is_busy(ui));
     });
     if save {
         app.save(ctx);
     } else if discard {
         app.discard();
     }
+}
+
+/// In the middle of a drag or of typing.
+pub fn is_busy(ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused()
+}
+
+/// Ctrl+Z, unless it belongs to a text field.
+pub fn undo_keys(ui: &Ui) -> bool {
+    !ui.ctx().text_edit_focused()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+}
+
+fn undo_edit(review: &mut Review) {
+    let Some(edit) = review.history.undo() else { return };
+    review.edit = edit;
+    (review.selected, review.cut) = (None, None);
+    let fps = review.clip.fps;
+    if review.preview.is_playing() {
+        review.preview.play(review.edit.kept(fps), review.edit.speed);
+    } else {
+        review.preview.show(first_kept(&review.edit, fps));
+    }
+}
+
+fn first_kept(edit: &Edit, fps: u32) -> f64 {
+    edit.kept(fps).first().map_or(edit.trim.start, |k| k.start)
+}
+
+/// Pieces cut out of the middle: a new one, the ends of the selected one, and the way back. Returns
+/// the end that was moved.
+fn cut_row(ui: &mut Ui, review: &mut Review) -> Option<TrimEnd> {
+    let (duration, fps) = (review.clip.duration, review.clip.fps);
+    let mut moved = None;
+    ui.horizontal(|ui| {
+        let add = ui.add(btn(t("Cut out a piece"))).on_hover_text(t("Marks a piece in the middle. Its ends can be dragged on the bar."));
+        if add.clicked()
+            && let Some(i) = review.edit.add_cut(fps)
+        {
+            review.cut = Some(i);
+            moved = Some(TrimEnd::CutStart(i));
+        }
+        if let Some((i, cut)) = review.cut.and_then(|i| Some((i, *review.edit.cuts.get(i)?))) {
+            ui.add_space(4.0);
+            for (name, secs, start) in [(t("From"), cut.start, true), (t("To"), cut.end, false)] {
+                ui.label(caps(name, MUTED));
+                for (label, tip, by) in [("‹", t("One frame earlier"), -1.0), ("›", t("One frame later"), 1.0)] {
+                    if by > 0.0 {
+                        ui.label(mono(fmt_precise(secs), 12.0, TEXT));
+                    }
+                    if ui.add(btn(label)).on_hover_text(tip).clicked() {
+                        review.edit.move_cut(i, start, secs + by / f64::from(fps.max(1)), duration);
+                        moved = Some(if start { TrimEnd::CutStart(i) } else { TrimEnd::CutEnd(i) });
+                    }
+                }
+            }
+            if ui.add(btn(t("Restore"))).on_hover_text(t("Keep this piece after all")).clicked() {
+                review.edit.cuts.remove(i);
+                review.cut = None;
+                moved = None;
+                review.preview.show(cut.start);
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let undo = ui.add_enabled(review.history.can_undo(), btn(t("Undo")));
+            if undo.on_hover_text(t("Take back the last change")).clicked() {
+                undo_edit(review);
+                moved = None;
+            }
+            let note = match review.edit.cuts.len() {
+                // The room goes to the selected piece.
+                _ if review.cut.is_some() => return,
+                0 => return,
+                1 => t("1 piece cut out").to_string(),
+                n => tf("{} pieces cut out", &[&n]),
+            };
+            ui.add(egui::Label::new(mono(note, 11.0, DIM)).truncate());
+        });
+    });
+    moved
 }
 
 const PREVIEW_SIZE: Vec2 = Vec2::new(384.0, 216.0);
@@ -1258,10 +1349,12 @@ fn trim_row(ui: &mut Ui, name: &str, secs: f64) -> i32 {
     step
 }
 
-/// Two-handle range bar over a filmstrip of the clip. Returns the end that was moved.
+/// Range bar over a filmstrip of the clip, with two handles for the kept range and two for every
+/// piece that is cut out. Returns the end that was moved.
 fn trim_bar(
     ui: &mut Ui,
-    trim: &mut Trim,
+    edit: &mut Edit,
+    selected: &mut Option<usize>,
     duration: f64,
     thumbs: &[Option<egui::TextureHandle>],
     aspect: f32,
@@ -1275,23 +1368,34 @@ fn trim_bar(
 
     let mut moved = None;
     let id = resp.id.with("handle");
-    if let Some(pos) = resp.interact_pointer_pos() {
+    // Not yet while the button has only gone down: which handle is meant is decided below.
+    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
+        let inside = edit.cuts.iter().position(|c| (to_x(c.start)..=to_x(c.end)).contains(&pos.x));
         if resp.drag_started() || resp.clicked() {
-            let nearest = if (pos.x - to_x(trim.start)).abs() <= (pos.x - to_x(trim.end)).abs() {
-                TrimEnd::Start
-            } else {
-                TrimEnd::End
-            };
+            // Where the button went down, not where the drag was noticed.
+            let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            let nearest = nearest_end(edit, |t| (from.x - to_x(t)).abs());
             ui.data_mut(|d| d.insert_temp(id, nearest));
+            *selected = match nearest {
+                TrimEnd::CutStart(i) | TrimEnd::CutEnd(i) => Some(i),
+                _ => inside,
+            };
         }
         let handle = ui.data(|d| d.get_temp::<TrimEnd>(id)).unwrap_or(TrimEnd::Start);
-        let before = *trim;
-        match handle {
-            TrimEnd::Start => trim.set_start(to_t(pos.x), duration),
-            TrimEnd::End => trim.set_end(to_t(pos.x), duration),
+        // A click on a piece only selects it.
+        if inside.is_none() || !resp.clicked() {
+            let before = edit.clone();
+            let secs = to_t(pos.x);
+            match handle {
+                TrimEnd::Start => edit.trim.set_start(secs, duration),
+                TrimEnd::End => edit.trim.set_end(secs, duration),
+                TrimEnd::CutStart(i) => edit.move_cut(i, true, secs, duration),
+                TrimEnd::CutEnd(i) => edit.move_cut(i, false, secs, duration),
+            }
+            moved = (*edit != before).then_some(handle);
         }
-        moved = (*trim != before).then_some(handle);
     }
+    let trim = edit.trim;
 
     let p = ui.painter();
     p.rect_filled(track, CornerRadius::ZERO, LINE_STRONG);
@@ -1306,6 +1410,15 @@ fn trim_bar(
         p.rect_filled(cut, CornerRadius::ZERO, Color32::from_black_alpha(190));
     }
     p.rect_stroke(kept, CornerRadius::ZERO, Stroke::new(2.0, accent()), egui::StrokeKind::Inside);
+    for (i, cut) in edit.cuts.iter().enumerate() {
+        let gone = Rect::from_x_y_ranges(to_x(cut.start)..=to_x(cut.end), track.y_range());
+        p.rect_filled(gone, CornerRadius::ZERO, Color32::from_black_alpha(190));
+        let color = if *selected == Some(i) { WARN } else { MUTED };
+        for x in [gone.left(), gone.right()] {
+            let h = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(4.0, rect.height()));
+            p.rect_filled(h, CornerRadius::same(1), color);
+        }
+    }
     if let Some(t) = playhead {
         p.vline(to_x(t), track.y_range(), Stroke::new(2.0, TEXT));
     }
@@ -1314,6 +1427,16 @@ fn trim_bar(
         p.rect_filled(h, CornerRadius::same(1), TEXT);
     }
     moved
+}
+
+/// The handle with the smallest `distance`. Of handles in the same place, the kept range's come last,
+/// so that a piece at the very start or end can still be made shorter.
+fn nearest_end(edit: &Edit, distance: impl Fn(f64) -> f32) -> TrimEnd {
+    let cuts = edit.cuts.iter().enumerate();
+    cuts.flat_map(|(i, c)| [(TrimEnd::CutStart(i), c.start), (TrimEnd::CutEnd(i), c.end)])
+        .chain([(TrimEnd::Start, edit.trim.start), (TrimEnd::End, edit.trim.end)])
+        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
+        .map_or(TrimEnd::Start, |(end, _)| end)
 }
 
 /// Texture area that fills a cell of aspect `cell` with a picture of aspect `image`, cropping the
@@ -1506,6 +1629,7 @@ pub fn to_region(sel: Rect, view: Rect, image_size: [u32; 2], monitor_id: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::Trim;
 
     #[test]
     fn panels_of_a_row_follow_the_tallest_and_shrink_again() {
@@ -1556,6 +1680,19 @@ mod tests {
         assert_eq!(fmt_precise(0.29), "00:00.29");
         assert_eq!(fmt_precise(59.999), "01:00.00");
         assert_eq!(fmt_precise(61.5), "01:01.50");
+    }
+
+    #[test]
+    fn the_nearest_handle_is_taken_and_pieces_go_first() {
+        let cuts = vec![Trim { start: 2.0, end: 4.0 }];
+        let edit = Edit { cuts, ..Edit::new(10.0) };
+        let at = |edit: &Edit, t: f64| nearest_end(edit, |h| (h - t).abs() as f32);
+        assert_eq!(at(&edit, 0.4), TrimEnd::Start);
+        assert_eq!(at(&edit, 1.6), TrimEnd::CutStart(0));
+        assert_eq!(at(&edit, 4.5), TrimEnd::CutEnd(0));
+        assert_eq!(at(&edit, 9.0), TrimEnd::End);
+        let at_start = Edit { cuts: vec![Trim { start: 0.0, end: 4.0 }], ..edit };
+        assert_eq!(at(&at_start, 0.0), TrimEnd::CutStart(0));
     }
 
     #[test]
