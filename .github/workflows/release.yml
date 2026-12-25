@@ -1,0 +1,200 @@
+name: Release
+
+# A v* tag builds, checks and publishes a release. The tag must be the app's version.
+# A manual run only builds; its installers are kept as workflow artifacts for a few days.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  LINUX_DEPS: >-
+    build-essential pkg-config clang libclang-dev curl file xz-utils
+    libpipewire-0.3-dev libspa-0.2-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev
+    libxcb-xfixes0-dev libx11-dev libxrandr-dev libxkbcommon-dev libwayland-dev
+    libegl1-mesa-dev libgbm-dev libdbus-1-dev libasound2-dev
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Draft release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the app's version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but Cargo.toml has version $version. Change the version, commit, and tag that commit."
+            exit 1
+          fi
+
+      # The builds attach their files to this draft, so no workflow artifacts are
+      # stored. It stays a draft until the publish job has all of them.
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$TAG" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"' 2>/dev/null || echo none)"
+          case "$state" in
+            none) ;;
+            "true "*) echo "Using the draft that is already there."; exit 0 ;;
+            "false 0") gh release edit "$TAG" --draft=true; exit 0 ;; # made by hand, still without files
+            *) echo "::error::$TAG is already published. Raise the version and use a new tag."; exit 1 ;;
+          esac
+          sed "s/VERSION/${TAG#v}/g" > notes.md <<'EOF'
+          Records the screen, a window or a region as MP4 or GIF, with ffmpeg included.
+
+          | System | File |
+          | --- | --- |
+          | macOS (Apple chip) | `Record-Smithy_VERSION_aarch64.dmg` |
+          | Windows (64-bit) | `Record-Smithy_VERSION_x64-setup.exe` |
+          | Linux (64-bit) | `Record-Smithy_VERSION_amd64.AppImage` |
+
+          The app is not signed with a paid certificate, so macOS and Windows warn at the [first start](https://github.com/JustSomeInu/record-smithy#first-start). `SHA256SUMS.txt` has the checksums of the three files.
+          EOF
+          gh release create "$TAG" --verify-tag --draft --title "Record Smithy $TAG" --notes-file notes.md --generate-notes
+
+  check:
+    name: Check (clippy + tests)
+    # Manual runs skip the draft job and still go on.
+    needs: draft
+    if: ${{ !cancelled() && (needs.draft.result == 'success' || needs.draft.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_DEPS ffmpeg
+      # Pinned: a newer Rust can add lints that stop a release. Raise it after checking.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - name: cargo clippy (warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test
+
+  build:
+    name: Build (${{ matrix.name }})
+    # Not a plain "needs": in manual runs the skipped draft job would skip this one too.
+    needs: check
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            triple: aarch64-apple-darwin
+          - name: Windows
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+          - name: Linux
+            # xcap's PipeWire bindings need PipeWire >= 1.0 headers (22.04 ships 0.3.48).
+            os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_DEPS
+
+      # Pinned: a newer Rust can add lints that stop a release. Raise it after checking.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: swatinem/rust-cache@v2
+
+      - name: Build release binary
+        if: runner.os != 'macOS'
+        run: cargo build --release
+
+      - name: Download static ffmpeg
+        if: runner.os != 'macOS'
+        run: TARGET_TRIPLE=${{ matrix.triple }} bash scripts/fetch_ffmpeg.sh
+
+      - name: Package (macOS .dmg)
+        if: runner.os == 'macOS'
+        run: bash build_macos.sh
+
+      - name: Package (Windows installer)
+        if: runner.os == 'Windows'
+        run: bash scripts/package_windows.sh
+
+      - name: Package (Linux AppImage)
+        if: runner.os == 'Linux'
+        run: bash scripts/package_appimage.sh
+
+      - name: Attach the installer to the draft release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" dist/Record-Smithy_* --clobber
+
+      # Manual runs only: artifacts count against the account's storage quota.
+      - name: Keep the installer of a manual run
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-forge-${{ matrix.name }}
+          path: dist/Record-Smithy_*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only when every build succeeded. Otherwise the release stays a draft.
+  publish:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      # Smithy Hub finds the files by the ends of their names.
+      - name: Check the files and add SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --dir release
+          cd release
+          rm -f SHA256SUMS.txt
+          name="Record-Smithy_${TAG#v}"
+          files=("${name}_aarch64.dmg" "${name}_amd64.AppImage" "${name}_x64-setup.exe")
+          if ! diff <(printf '%s\n' "${files[@]}" | sort) <(printf '%s\n' * | sort); then
+            echo "::error::The draft must have exactly these files: ${files[*]}"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+
+      - name: Publish
+        run: gh release edit "$TAG" --draft=false --latest

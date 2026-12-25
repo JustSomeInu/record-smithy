@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- One style for all apps: this tile; lines of 30, 22 and 14 with round corners; fills at 18 %, and one color for each purpose with the tile in a dark shade of it. Here: capture corners around a record button. -->
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="14" stdDeviation="17" flood-opacity=".55"/></filter>
+    <clipPath id="tile"><rect x="112" y="112" width="800" height="800" rx="174"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#22141d" filter="url(#shadow)"/>
+  <rect x="106" y="106" width="812" height="812" rx="180" fill="none" stroke="#4f2c42" stroke-width="12"/>
+  <path clip-path="url(#tile)" d="M148 112V912M112 148H912M196 112V912M112 196H912M244 112V912M112 244H912M292 112V912M112 292H912M340 112V912M112 340H912M388 112V912M112 388H912M436 112V912M112 436H912M484 112V912M112 484H912M532 112V912M112 532H912M580 112V912M112 580H912M628 112V912M112 628H912M676 112V912M112 676H912M724 112V912M112 724H912M772 112V912M112 772H912M820 112V912M112 820H912M868 112V912M112 868H912M916 112V912M112 916H912" stroke="#fff" stroke-opacity=".025" stroke-width="2"/>
+  <path d="M237 402V326a44 44 0 0 1 44-44H377M647 282H743a44 44 0 0 1 44 44V402M787 622V698a44 44 0 0 1-44 44H647M377 742H281a44 44 0 0 1-44-44V622" fill="none" stroke="#ff6ac8" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="512" cy="512" r="128" fill="#ff6ac8" fill-opacity=".18"/>
+  <circle cx="512" cy="512" r="128" fill="none" stroke="#ff6ac8" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="512" cy="512" r="66" fill="#ff6ac8"/>
+</svg>
