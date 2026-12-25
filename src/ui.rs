@@ -543,6 +543,7 @@ fn header(app: &mut ClipForgeApp, ui: &mut Ui) {
                 if let Err(e) = &app.ffmpeg {
                     missing_pill(ui, t("ffmpeg missing"), &message(e));
                 }
+                advanced::language_menu(app, ui);
                 recent_clips(app, ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add_space(12.0);

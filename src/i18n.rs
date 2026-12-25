@@ -14,7 +14,7 @@ use crate::german::TABLE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
-    /// German on a German system, English on any other.
+    /// The one chosen in Smithy Hub, else German on a German system and English on any other.
     #[default]
     System,
     English,
@@ -50,7 +50,9 @@ static GERMAN: AtomicBool = AtomicBool::new(false);
 
 /// Choose the language; everything drawn from now on uses it.
 pub fn set(language: Language) {
-    let system = sys_locale::get_locale();
+    // The language chosen in Smithy Hub for all apps goes before that of the system.
+    let all = crate::settings::suite_dir().and_then(|d| crate::suite::language(&d));
+    let system = all.map(str::to_string).or_else(sys_locale::get_locale);
     GERMAN.store(language.is_german(system.as_deref()), Ordering::Relaxed);
 }
 

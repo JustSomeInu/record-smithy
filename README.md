@@ -42,6 +42,8 @@
 - **Speed**: save at 0.5x, 1x, 1.5x, 2x or 4x. The sound follows at its normal pitch. Crop and speed
   work for both MP4 and GIF.
 
+The language is chosen at the top right: English, German, or **Automatic**, which follows the system.
+
 The window opens where it was closed. If something goes wrong, **Copy error report** puts the details
 on the clipboard to pass on; nothing is sent, and the name of the home folder is left out.
 
@@ -61,7 +63,6 @@ The **Simple | Advanced** switch in the header adds a row of options. All of the
   filled with black for the whole clip.
 - **When finished**: play a sound, open the folder, or put the computer to sleep once a clip is saved.
   Sleep counts down 30 seconds first and can be cancelled. It is off again when the app is closed.
-- **Language**: English or German. **Automatic** follows the system.
 
 ## Download
 

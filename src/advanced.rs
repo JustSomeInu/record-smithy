@@ -20,28 +20,29 @@ pub fn panels(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
             finish_toggles(app, ui);
             ui.label(RichText::new(t("After a clip was saved")).size(11.0).color(DIM));
         });
-        language_row(app, &mut cols[2]);
         update_row(app, &mut cols[2], ctx);
     });
 }
 
-fn language_row(app: &mut ClipForgeApp, ui: &mut Ui) {
+/// The menu in the header that chooses the language.
+pub fn language_menu(app: &mut ClipForgeApp, ui: &mut Ui) {
     let before = app.options.language;
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        ui.label(caps(t("Language"), MUTED));
-        // Languages are named in themselves, so that everyone finds their own.
-        let name = |l: Language| match l {
-            Language::System => t("Automatic"),
-            Language::English => "English",
-            Language::German => "Deutsch",
-        };
-        ComboBox::from_id_salt("language").width(120.0).selected_text(name(before)).show_ui(ui, |ui| {
+    // Languages are named in themselves, so that everyone finds their own.
+    let name = |l: Language| match l {
+        Language::System => t("Automatic"),
+        Language::English => "English",
+        Language::German => "Deutsch",
+    };
+    ComboBox::from_id_salt("language")
+        .width(96.0)
+        .selected_text(name(before))
+        .show_ui(ui, |ui| {
             for l in Language::ALL {
                 ui.selectable_value(&mut app.options.language, l, name(l));
             }
-        });
-    });
+        })
+        .response
+        .on_hover_text(t("Language"));
     if app.options.language != before {
         i18n::set(app.options.language);
         app.save_options();
