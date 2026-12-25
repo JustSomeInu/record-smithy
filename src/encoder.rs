@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Receiver;
 
 use crate::capture::CaptureEvent;
+use crate::draw::{self, Mark};
 use crate::ffmpeg;
 use crate::i18n::key;
 
@@ -224,6 +225,8 @@ pub struct Edit {
     pub cover: Cover,
     /// Pieces left out, in order and without overlaps; see [`add_cut`](Self::add_cut).
     pub cuts: Vec<Trim>,
+    /// Arrows, boxes and text on the recorded picture, on top of what is hidden.
+    pub marks: Vec<Mark>,
 }
 
 impl Edit {
@@ -235,6 +238,7 @@ impl Edit {
             hidden: Vec::new(),
             cover: Cover::default(),
             cuts: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -304,6 +308,7 @@ impl Edit {
             && self.speed == 1.0
             && self.hidden.is_empty()
             && self.cuts.is_empty()
+            && self.marks.iter().all(Mark::is_empty)
     }
 
     /// Picture size after cropping.
@@ -344,17 +349,46 @@ impl Edit {
         }
     }
 
-    /// Hidden parts, crop and speed at `fps`. The last frame repeats without end; limit the output with
-    /// [`Self::frame_count`].
-    fn video_filter(&self, clip: &RecordedClip, fps: u32) -> String {
+    /// FFmpeg options that apply all changes to the picture and end with the filters `tail`. The
+    /// pictures of the marks are the inputs from number `input` on. The last frame repeats without
+    /// end; limit the output with [`Self::frame_count`].
+    fn video_args(&self, clip: &RecordedClip, fps: u32, overlays: &[Overlay], input: usize, tail: &str) -> Vec<String> {
+        let cover = cover_filter(&self.hidden, self.cover, clip.height);
         let crop = self.crop.map(|c| format!("crop={}:{}:{}:{},", c.width, c.height, c.x, c.y));
-        format!(
-            "{}{}{}setpts=(PTS-STARTPTS)/{},fps={fps}:round=up,tpad=stop=-1:stop_mode=clone",
+        let rest = format!(
+            "{}{}setpts=(PTS-STARTPTS)/{},fps={fps}:round=up,tpad=stop=-1:stop_mode=clone,{tail}",
             cut_filter(&self.kept(clip.fps), clip.fps),
-            cover_filter(&self.hidden, self.cover, clip.height),
             crop.unwrap_or_default(),
             self.speed
-        )
+        );
+        if overlays.is_empty() {
+            return vec![s("-map"), s("0:v"), s("-vf"), format!("{cover}{rest}")];
+        }
+        let first = self.kept_frames(clip.fps).first().map_or(0, |k| k.0);
+        let mut graph = format!("[0:v]{cover}null[v0];");
+        for (i, o) in overlays.iter().enumerate() {
+            // Counted from the first frame that is decoded.
+            let when = o.frames.map(|(a, b)| {
+                format!(":enable='gte(n,{})*lt(n,{})'", a.saturating_sub(first), b.saturating_sub(first))
+            });
+            let when = when.unwrap_or_default();
+            graph += &format!("[v{i}][{}:v]overlay={}:{}{when}[v{}];", input + i, o.x, o.y, i + 1);
+        }
+        graph += &format!("[v{}]{rest}[vout]", overlays.len());
+        vec![s("-filter_complex"), graph, s("-map"), s("[vout]")]
+    }
+
+    /// Draw every mark into a picture of its own in the clip's folder.
+    fn overlays(&self, clip: &RecordedClip) -> Result<Vec<Overlay>> {
+        let mut made = Vec::new();
+        for (i, mark) in self.marks.iter().enumerate() {
+            let Some(sprite) = draw::sprite(mark, (clip.width, clip.height), 1.0) else { continue };
+            let file = clip.temp_dir.join(format!("mark-{i}.png"));
+            sprite.image.save(&file).context("drawing a mark")?;
+            let frames = mark.when.map(|(start, end)| Trim { start, end }.frames(clip.fps));
+            made.push(Overlay { file, x: sprite.x, y: sprite.y, frames });
+        }
+        Ok(made)
     }
 
     /// Changes the speed of the sound but not its pitch; empty at normal speed.
@@ -370,6 +404,16 @@ impl Edit {
         let secs = self.frame_count(clip, clip.fps) as f64 / f64::from(clip.fps);
         format!("apad=pad_dur=1,{tempo},atrim=end={secs:.6}")
     }
+}
+
+/// A mark drawn for FFmpeg to lay over the recorded picture.
+#[derive(Debug)]
+pub struct Overlay {
+    file: PathBuf,
+    x: i32,
+    y: i32,
+    /// Frames of the recording that show it, `[first, after the last)`; `None` is all of them.
+    frames: Option<(u64, u64)>,
 }
 
 /// A finished recording waiting in the temp directory to be saved or discarded.
@@ -427,7 +471,7 @@ pub fn live_video_args(width: u32, height: u32, fps: u32, quality: Quality, out:
 }
 
 /// Arguments for the final MP4: intermediate video + WAV track(s) -> H.264 + AAC with faststart.
-pub fn mux_args(clip: &RecordedClip, edit: &Edit, out: &Path) -> Vec<String> {
+pub fn mux_args(clip: &RecordedClip, edit: &Edit, overlays: &[Overlay], out: &Path) -> Vec<String> {
     let audio = &clip.audio;
     let copy = edit.keeps_video(clip.duration);
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"].map(s).to_vec();
@@ -456,7 +500,17 @@ pub fn mux_args(clip: &RecordedClip, edit: &Edit, out: &Path) -> Vec<String> {
             a.extend([s("-i"), wav.display().to_string()]);
         }
     }
-    a.extend([s("-map"), s("0:v")]);
+    let first_overlay = 1 + inputs.iter().flatten().count();
+    for o in overlays {
+        a.extend([s("-i"), o.file.display().to_string()]);
+    }
+    if copy {
+        a.extend([s("-map"), s("0:v")]);
+    } else {
+        // Frame-accurate cuts, crops and speed changes need a re-encode; untouched clips are
+        // copied losslessly.
+        a.extend(edit.video_args(clip, clip.fps, overlays, first_overlay, EVEN_PAD_FILTER));
+    }
     let tempo = edit.audio_filter(clip);
     match audio.len() {
         0 => {}
@@ -483,9 +537,6 @@ pub fn mux_args(clip: &RecordedClip, edit: &Edit, out: &Path) -> Vec<String> {
     if copy {
         a.extend([s("-c:v"), s("copy")]);
     } else {
-        // Frame-accurate cuts, crops and speed changes need a re-encode; untouched clips are
-        // copied losslessly.
-        a.extend([s("-vf"), format!("{},{EVEN_PAD_FILTER}", edit.video_filter(clip, clip.fps))]);
         a.extend([s("-frames:v"), s(edit.frame_count(clip, clip.fps))]);
         a.extend(h264_args(clip.quality));
     }
@@ -530,16 +581,18 @@ pub fn gif_size(width: u32, height: u32) -> (u32, u32) {
     (w, even(h))
 }
 
-pub fn gif_decode_args(clip: &RecordedClip, edit: &Edit) -> (Vec<String>, u32, u32, u32) {
+pub fn gif_decode_args(clip: &RecordedClip, edit: &Edit, overlays: &[Overlay]) -> (Vec<String>, u32, u32, u32) {
     let fps = clip.fps.min(GIF_MAX_FPS);
     let (width, height) = edit.size(clip);
     let (w, h) = gif_size(width, height);
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error"].map(s).to_vec();
     a.extend(edit.video_seek(clip));
     a.extend([s("-i"), clip.video.display().to_string()]);
+    for o in overlays {
+        a.extend([s("-i"), o.file.display().to_string()]);
+    }
+    a.extend(edit.video_args(clip, fps, overlays, 1, &format!("scale={w}:{h}:flags=lanczos")));
     a.extend([
-        s("-vf"),
-        format!("{},scale={w}:{h}:flags=lanczos", edit.video_filter(clip, fps)),
         s("-frames:v"),
         s(edit.frame_count(clip, fps)),
         s("-f"),
@@ -633,7 +686,7 @@ pub fn spawn_live_encoder(
 /// Final MP4: mux the WAV track(s) into the recorded video, applying the edits.
 pub fn export_mp4(ffmpeg_path: &Path, clip: &RecordedClip, edit: &Edit, out: &Path) -> Result<()> {
     let mut child = ffmpeg::command(ffmpeg_path)
-        .args(mux_args(clip, edit, out))
+        .args(mux_args(clip, edit, &edit.overlays(clip)?, out))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -644,7 +697,7 @@ pub fn export_mp4(ffmpeg_path: &Path, clip: &RecordedClip, edit: &Edit, out: &Pa
 
 /// GIF: decode the recorded video to RGBA through FFmpeg and feed `gifski`.
 pub fn export_gif(ffmpeg_path: &Path, clip: &RecordedClip, edit: &Edit, out: &Path) -> Result<()> {
-    let (args, w, h, fps) = gif_decode_args(clip, edit);
+    let (args, w, h, fps) = gif_decode_args(clip, edit, &edit.overlays(clip)?);
     let mut child = ffmpeg::command(ffmpeg_path)
         .args(args)
         .stdout(Stdio::piped())
@@ -733,7 +786,7 @@ mod tests {
 
     #[test]
     fn mux_untrimmed_copies_video_and_encodes_aac() {
-        let a = joined(&mux_args(&clip(&["mic.wav"], Quality::High), &Edit::new(10.0), Path::new("out.mp4")));
+        let a = joined(&mux_args(&clip(&["mic.wav"], Quality::High), &Edit::new(10.0), &[], Path::new("out.mp4")));
         assert!(a.contains("-map 0:v -map 1:a"));
         assert!(a.contains("-c:v copy"));
         assert!(a.contains("-c:a aac -b:a 192k -movflags +faststart out.mp4"));
@@ -743,7 +796,7 @@ mod tests {
     #[test]
     fn mux_trimmed_reencodes_and_trims_every_input() {
         let clip = clip(&["mic.wav", "sys.wav"], Quality::Standard);
-        let a = joined(&mux_args(&clip, &trimmed_edit(1.0, 2.5), Path::new("out.mp4")));
+        let a = joined(&mux_args(&clip, &trimmed_edit(1.0, 2.5), &[], Path::new("out.mp4")));
         assert!(a.contains("-ss 0.9833 -i v.mp4"));
         assert!(a.contains("-ss 1.000000 -to 2.500000 -i mic.wav -ss 1.000000 -to 2.500000 -i sys.wav"));
         assert!(a.contains("-frames:v 45"));
@@ -757,7 +810,7 @@ mod tests {
     fn high_quality_lowers_crf_everywhere() {
         let live = joined(&live_video_args(1920, 1080, 60, Quality::High, Path::new("v.mp4")));
         assert!(live.contains("-c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p"));
-        let trimmed = joined(&mux_args(&clip(&[], Quality::High), &trimmed_edit(0.0, 1.0), Path::new("o.mp4")));
+        let trimmed = joined(&mux_args(&clip(&[], Quality::High), &trimmed_edit(0.0, 1.0), &[], Path::new("o.mp4")));
         assert!(trimmed.contains("-crf 16"));
     }
 
@@ -773,20 +826,20 @@ mod tests {
 
     #[test]
     fn mux_without_audio_has_no_audio_codec() {
-        let a = joined(&mux_args(&clip(&[], Quality::Standard), &Edit::new(10.0), Path::new("o.mp4")));
+        let a = joined(&mux_args(&clip(&[], Quality::Standard), &Edit::new(10.0), &[], Path::new("o.mp4")));
         assert!(!a.contains("aac"));
     }
 
     #[test]
     fn speed_changes_the_sound_with_the_picture() {
         let edit = |speed| Edit { speed, ..Edit::new(10.0) };
-        let one = |speed| joined(&mux_args(&clip(&["m.wav"], Quality::Standard), &edit(speed), Path::new("o.mp4")));
+        let one = |speed| joined(&mux_args(&clip(&["m.wav"], Quality::Standard), &edit(speed), &[], Path::new("o.mp4")));
         assert!(one(2.0).contains("setpts=(PTS-STARTPTS)/2,fps=30:round=up"));
         assert!(one(2.0).contains(",atempo=2,atrim=end=5.000000 "));
         assert!(one(4.0).contains(",atempo=2,atempo=2,atrim"));
         assert!(one(0.5).contains("-af apad=pad_dur=1,atempo=0.5,atrim"));
         assert!(one(0.5).contains("-frames:v 600"));
-        let two = joined(&mux_args(&clip(&["m.wav", "s.wav"], Quality::Standard), &edit(1.5), Path::new("o.mp4")));
+        let two = joined(&mux_args(&clip(&["m.wav", "s.wav"], Quality::Standard), &edit(1.5), &[], Path::new("o.mp4")));
         assert!(two.contains("normalize=0,apad=pad_dur=1,atempo=1.5,atrim=end=6.666667[aout]"));
     }
 
@@ -1183,6 +1236,77 @@ mod tests {
         }
     }
 
+    /// Marks have to be on exactly their frames and at their place, whatever else is changed, and
+    /// have their own colour.
+    #[test]
+    fn marks_are_burnt_in_at_their_time_and_place() {
+        use crate::draw::{COLORS, Kind, Size};
+        let Ok(ff) = ffmpeg::locate() else { return };
+        for fps in [30, 60] {
+            let dir = tempfile::tempdir().unwrap();
+            let clip = numbered_clip(&ff, dir.path(), fps, 60);
+            let secs = |f: u32| f64::from(f) / f64::from(fps);
+            let bar = |x: f32, color, when: Option<(u32, u32)>| Mark {
+                kind: Kind::Box,
+                from: (x, 40.0),
+                to: (x + 2.0, 100.0),
+                color,
+                size: Size::Large,
+                when: when.map(|(a, b)| (secs(a), secs(b))),
+            };
+            let marks = vec![bar(80.0, COLORS[0], None), bar(200.0, COLORS[2], Some((13, 38)))];
+            for (trim, cuts, crop, speed) in [
+                ((0, 60), vec![], None, 1.0),
+                ((5, 60), vec![(20, 30)], Some(Crop { x: 32, y: 16, width: 230, height: 100 }), 1.0),
+                ((20, 50), vec![], None, 1.0),
+                ((0, 60), vec![(10, 12)], None, 2.0),
+            ] {
+                let edit = Edit {
+                    trim: cut(trim.0, trim.1, fps),
+                    cuts: cuts.iter().map(|(a, b)| cut(*a, *b, fps)).collect(),
+                    marks: marks.clone(),
+                    crop,
+                    speed,
+                    ..Edit::new(clip.duration)
+                };
+                let kept: Vec<u32> = (trim.0..trim.1).filter(|f| !cuts.iter().any(|(a, b)| (*a..*b).contains(f))).collect();
+                let (w, h) = edit.size(&clip);
+                let (left, top) = crop.map_or((0, 0), |c| (c.x, c.y));
+                for format in ["mp4", "gif"] {
+                    let out = dir.path().join(format!("o.{format}"));
+                    let export = if format == "gif" { export_gif } else { export_mp4 };
+                    export(&ff, &clip, &edit, &out).unwrap();
+                    let mut cmd = ffmpeg::command(&ff);
+                    // GIFs leave out frames that repeat the one before, so go by their times.
+                    let out_fps = if format == "gif" { 30 } else { fps };
+                    cmd.args(["-v", "error", "-i"]).arg(&out);
+                    cmd.args(["-r", &out_fps.to_string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+                    let raw = cmd.output().unwrap().stdout;
+                    let frames: Vec<&[u8]> = raw.chunks((w * h * 3) as usize).collect();
+                    assert!(frames.len() > 10);
+                    let near = |f: &[u8], x: u32, color: [u8; 3]| {
+                        let i = (((70 - top) * w + x - left) * 3) as usize;
+                        f[i..i + 3].iter().zip(color).all(|(a, b)| a.abs_diff(b) < 40)
+                    };
+                    let what = format!("{fps} fps, {format}, {trim:?}, {cuts:?}, {speed}x");
+                    assert!(frames.iter().all(|f| near(f, 81, COLORS[0])), "{what}: always there, and red");
+                    let step = f64::from(fps) * speed / f64::from(out_fps);
+                    let shown: Vec<bool> = frames.iter().map(|f| near(f, 201, COLORS[2])).collect();
+                    let want: Vec<bool> = (0..frames.len())
+                        .map(|i| (13..38).contains(&kept[((i as f64 * step) as usize).min(kept.len() - 1)]))
+                        .collect();
+                    if format == "mp4" {
+                        assert_eq!(shown, want, "{what}");
+                    } else {
+                        // Times in a GIF are whole hundredths of a second.
+                        let count = |v: &[bool]| v.iter().filter(|s| **s).count();
+                        assert!(count(&shown).abs_diff(count(&want)) <= 2, "{what}: {shown:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn pieces_never_cross_or_touch_other_pieces() {
         let mut e = Edit::new(9.0);
@@ -1276,13 +1400,13 @@ mod tests {
         let hidden = vec![Crop { x: 10, y: 20, width: 100, height: 60 }];
         let edit = Edit { hidden, ..Edit::new(10.0) };
         let clip = clip(&[], Quality::Standard);
-        let a = joined(&mux_args(&clip, &edit, Path::new("o.mp4")));
+        let a = joined(&mux_args(&clip, &edit, &[], Path::new("o.mp4")));
         assert!(!a.contains("-c:v copy"), "the untouched picture must never be saved");
         assert!(a.contains("scale=2:1:flags=area"), "one block covers 54 pixels: {a}");
         let crop = Some(Crop { x: 0, y: 0, width: 200, height: 200 });
         for cover in [Cover::Blur, Cover::Solid] {
             let edit = Edit { cover, crop, ..edit.clone() };
-            let (gif, ..) = gif_decode_args(&clip, &edit);
+            let (gif, ..) = gif_decode_args(&clip, &edit, &[]);
             let gif = joined(&gif);
             let hide = gif.find(if cover == Cover::Solid { "drawbox" } else { "overlay=10:20" }).unwrap();
             assert!(hide < gif.find("crop=200:200").unwrap() && hide < gif.find("lanczos").unwrap());

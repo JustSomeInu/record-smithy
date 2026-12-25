@@ -14,7 +14,9 @@ use crate::app::{
 use crate::app_audio::AudioApp;
 use crate::capture::{MonitorInfo, Region};
 use crate::encoder::{self, Crop, Edit, OutputFormat, Quality, SPEEDS, cover_filter};
+use crate::draw::Mark;
 use crate::i18n::{self, key, message, num, t, tf};
+use crate::marks::View;
 use crate::{recent, settings};
 
 pub const BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x10);
@@ -45,7 +47,7 @@ pub const ERR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 
 const RADIUS: CornerRadius = CornerRadius::same(4);
 const PANEL_RADIUS: CornerRadius = CornerRadius::same(6);
-const CONTROL_H: f32 = 28.0;
+pub const CONTROL_H: f32 = 28.0;
 
 pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(egui::Visuals::dark());
@@ -903,19 +905,12 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
             ui.vertical(|ui| {
                 ui.set_height(PREVIEW_SIZE.y);
                 ui.add_enabled_ui(!exporting, |ui| {
-                    let start = trim_row(ui, t("Start"), review.edit.trim.start);
-                    if start != 0 {
-                        review.edit.trim.set_start(review.edit.trim.start + f64::from(start) * frame, duration);
-                        moved = Some(TrimEnd::Start);
-                    }
-                    let end = trim_row(ui, t("End"), review.edit.trim.end);
-                    if end != 0 {
-                        review.edit.trim.set_end(review.edit.trim.end + f64::from(end) * frame, duration);
-                        moved = Some(TrimEnd::End);
-                    }
-                    crop_row(ui, &mut review.edit.crop, picture);
-                    if speed_row(ui, &mut review.edit.speed) && review.preview.is_playing() {
-                        review.preview.play(review.edit.kept(fps), review.edit.speed);
+                    if let EditTool::Mark(shape) = review.tool {
+                        if let Some(secs) = advanced::mark_rows(review, ui, shape) {
+                            review.preview.show(secs);
+                        }
+                    } else {
+                        moved = edit_rows(ui, review);
                     }
                 });
                 ui.horizontal(|ui| {
@@ -994,6 +989,29 @@ fn trim_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
+/// The rows next to the preview: both ends, the exact crop and the speed. Returns the end that was
+/// moved.
+fn edit_rows(ui: &mut Ui, review: &mut Review) -> Option<TrimEnd> {
+    let (duration, fps) = (review.clip.duration, review.clip.fps);
+    let frame = 1.0 / f64::from(fps.max(1));
+    let mut moved = None;
+    let start = trim_row(ui, t("Start"), review.edit.trim.start);
+    if start != 0 {
+        review.edit.trim.set_start(review.edit.trim.start + f64::from(start) * frame, duration);
+        moved = Some(TrimEnd::Start);
+    }
+    let end = trim_row(ui, t("End"), review.edit.trim.end);
+    if end != 0 {
+        review.edit.trim.set_end(review.edit.trim.end + f64::from(end) * frame, duration);
+        moved = Some(TrimEnd::End);
+    }
+    crop_row(ui, &mut review.edit.crop, (review.clip.width, review.clip.height));
+    if speed_row(ui, &mut review.edit.speed) && review.preview.is_playing() {
+        review.preview.play(review.edit.kept(fps), review.edit.speed);
+    }
+    moved
+}
+
 /// In the middle of a drag or of typing.
 pub fn is_busy(ui: &Ui) -> bool {
     ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused()
@@ -1006,9 +1024,11 @@ pub fn undo_keys(ui: &Ui) -> bool {
 }
 
 fn undo_edit(review: &mut Review) {
+    // Text may have been typed until just now.
+    review.history.note(&review.edit, false);
     let Some(edit) = review.history.undo() else { return };
     review.edit = edit;
-    (review.selected, review.cut) = (None, None);
+    (review.selected, review.cut, review.marker.selected) = (None, None, None);
     let fps = review.clip.fps;
     if review.preview.is_playing() {
         review.preview.play(review.edit.kept(fps), review.edit.speed);
@@ -1081,9 +1101,8 @@ const PREVIEW_SIZE: Vec2 = Vec2::new(384.0, 216.0);
 fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled: bool) {
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(PREVIEW_SIZE, sense);
-    let size = Vec2::new(picture.0 as f32, picture.1 as f32);
-    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-    let view = Rect::from_center_size(rect.center(), size * scale);
+    let whole = View::fit(rect, picture);
+    let (view, scale) = (whole.rect, whole.scale);
     // An area of the picture in view coordinates, and back.
     let on_view = |c: Crop| {
         let min = view.min + Vec2::new(c.x as f32, c.y as f32) * scale;
@@ -1091,6 +1110,13 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
     };
     let to_picture = |p: Pos2| ((p - view.min) / scale).to_pos2();
 
+    if let EditTool::Mark(shape) = review.tool {
+        if enabled {
+            review.marker.edit(ui, &resp, &mut review.edit.marks, shape, whole);
+        }
+        paint_picture(ui, review, rect, whole, enabled);
+        return;
+    }
     let hiding = review.tool == EditTool::Hide;
     // What a press at `pos` takes hold of, and which hidden area that is.
     let hold = |review: &Review, pos: Pos2| -> (Option<usize>, CropPart) {
@@ -1150,11 +1176,26 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
         });
     }
 
+    paint_picture(ui, review, rect, whole, false);
+}
+
+/// The frame as it will be saved, and what is being changed on it.
+fn paint_picture(ui: &Ui, review: &mut Review, rect: Rect, whole: View, marking: bool) {
+    let (view, scale) = (whole.rect, whole.scale);
+    let on_view = |c: Crop| {
+        let min = view.min + Vec2::new(c.x as f32, c.y as f32) * scale;
+        Rect::from_min_size(min, Vec2::new(c.width as f32, c.height as f32) * scale)
+    };
+    let hiding = review.tool == EditTool::Hide;
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::ZERO, BG);
     if let Some(t) = &review.preview.frame {
         p.image(t.id(), view, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
+    // Half a frame of tolerance, as the times are rounded.
+    let now = review.preview.time() + 0.5 / f64::from(review.clip.fps.max(1));
+    let seen = |m: &Mark| m.when.is_none_or(|(from, to)| (from..to).contains(&now));
+    review.marker.paint(p, &review.edit.marks, whole, marking, seen);
     p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, LINE_STRONG), egui::StrokeKind::Inside);
     if let Some(kept) = review.edit.crop.map(on_view) {
         for cut in [
@@ -1166,7 +1207,7 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
             p.rect_filled(cut, CornerRadius::ZERO, Color32::from_black_alpha(170));
         }
         p.rect_stroke(kept, CornerRadius::ZERO, Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
-        if !hiding {
+        if review.tool == EditTool::Crop {
             handles(p, kept);
         }
     }
@@ -1182,7 +1223,7 @@ fn picture_editor(ui: &mut Ui, review: &mut Review, picture: (u32, u32), enabled
     }
 }
 
-fn handles(p: &egui::Painter, area: Rect) {
+pub fn handles(p: &egui::Painter, area: Rect) {
     for corner in [area.left_top(), area.right_top(), area.left_bottom(), area.right_bottom()] {
         p.rect_filled(Rect::from_center_size(corner, Vec2::splat(6.0)), CornerRadius::same(1), TEXT);
     }
@@ -1190,7 +1231,7 @@ fn handles(p: &egui::Painter, area: Rect) {
 
 /// What a drag on the preview changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum CropPart {
+pub enum CropPart {
     New,
     Move,
     /// Edges that follow the pointer: -1 is left or top, 1 is right or bottom, 0 stays.
@@ -1198,7 +1239,7 @@ enum CropPart {
 }
 
 impl CropPart {
-    fn cursor(self) -> egui::CursorIcon {
+    pub fn cursor(self) -> egui::CursorIcon {
         match self {
             CropPart::New => egui::CursorIcon::Crosshair,
             CropPart::Move => egui::CursorIcon::Move,
@@ -1210,7 +1251,7 @@ impl CropPart {
     }
 }
 
-fn grab_part(crop: Option<Rect>, pos: Pos2) -> CropPart {
+pub fn grab_part(crop: Option<Rect>, pos: Pos2) -> CropPart {
     const REACH: f32 = 6.0;
     let Some(r) = crop.filter(|r| r.expand(REACH).contains(pos)) else { return CropPart::New };
     let edge = |p: f32, min: f32, max: f32| {
@@ -1325,7 +1366,7 @@ fn speed_row(ui: &mut Ui, speed: &mut f64) -> bool {
 }
 
 /// Label column of the rows next to the preview.
-fn row_label(ui: &mut Ui, name: &str) {
+pub fn row_label(ui: &mut Ui, name: &str) {
     let width = i18n::pick(44.0, 78.0);
     ui.allocate_ui_with_layout(Vec2::new(width, CONTROL_H), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_width(width);
@@ -1446,7 +1487,7 @@ fn cover_uv(image: f32, cell: f32) -> Rect {
     Rect::from_center_size(Pos2::new(0.5, 0.5), size)
 }
 
-fn fmt_precise(secs: f64) -> String {
+pub fn fmt_precise(secs: f64) -> String {
     // Whole hundredths first, so 0.29 does not become 0.28 and single frames show up.
     let hundredths = (secs.max(0.0) * 100.0).round() as u64;
     num(format!("{}.{:02}", fmt_clock((hundredths / 100) as f64), hundredths % 100))

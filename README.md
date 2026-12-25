@@ -64,6 +64,9 @@ The **Simple | Advanced** switch in the header adds a row of options. All of the
   it may choose other keys. While this is off, nothing is registered.
 - **Hide**: in the edit panel, drag over what nobody should see. The area is blurred beyond recovery or
   filled with black for the whole clip.
+- **Arrow, Box, Text**: in the edit panel, draw on the clip in six colours and three sizes. Each mark can be
+  moved and removed, and is shown for the whole clip or between two times. MP4 and GIF get them exactly as
+  the preview shows them.
 - **When finished**: play a sound, open the folder, or put the computer to sleep once a clip is saved.
   Sleep counts down 30 seconds first and can be cancelled. It is off again when the app is closed.
 

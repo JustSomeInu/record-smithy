@@ -125,6 +125,11 @@ impl Preview {
         self.request(Request::Play { run: self.run, kept, speed, cover: self.cover.clone() });
     }
 
+    /// The moment of the clip that is shown.
+    pub fn time(&self) -> f64 {
+        self.position.unwrap_or(self.shown)
+    }
+
     pub fn is_playing(&self) -> bool {
         self.position.is_some()
     }

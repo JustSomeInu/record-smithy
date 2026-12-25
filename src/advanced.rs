@@ -9,7 +9,8 @@ use crate::clicks;
 use crate::encoder::Cover;
 use crate::hotkeys::{Action, Combo};
 use crate::i18n::{self, Language, message, t, tf};
-use crate::ui::{DIM, ERR, MUTED, btn, caps, mono, panel, segmented, toggle_btn};
+use crate::marks::Shape;
+use crate::ui::{DIM, ERR, MUTED, btn, caps, fmt_precise, mono, panel, row_label, segmented, toggle_btn};
 
 /// Row of panels below the basic ones, while nothing is being edited.
 pub fn panels(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
@@ -246,7 +247,24 @@ pub fn finish_toggles(app: &mut ClipForgeApp, ui: &mut Ui) {
 pub fn hide_row(review: &mut Review, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.label(caps(t("Drag to"), MUTED));
-        segmented(ui, &mut review.tool, &[(EditTool::Crop, t("Crop")), (EditTool::Hide, t("Hide"))], true);
+        let tools = [
+            (EditTool::Crop, t("Crop")),
+            (EditTool::Hide, t("Hide")),
+            (EditTool::Mark(Shape::Arrow), t("Arrow")),
+            (EditTool::Mark(Shape::Box), t("Box")),
+            (EditTool::Mark(Shape::Text), t("Text")),
+        ];
+        segmented(ui, &mut review.tool, &tools, true);
+        if matches!(review.tool, EditTool::Mark(_)) {
+            let marks = review.edit.marks.iter().filter(|m| !m.is_empty()).count();
+            let note = match marks {
+                0 => return,
+                1 => t("1 mark on the clip").to_string(),
+                n => tf("{} marks on the clip", &[&n]),
+            };
+            ui.add(egui::Label::new(mono(note, 11.0, DIM)).truncate());
+            return;
+        }
         if review.tool != EditTool::Hide && review.edit.hidden.is_empty() {
             return;
         }
@@ -269,6 +287,64 @@ pub fn hide_row(review: &mut Review, ui: &mut Ui) {
     });
 }
 
+/// Look, text and time of the marks. Takes the place of the rows next to the preview meanwhile, so
+/// that the window does not grow. Returns the moment the preview
+/// should go to.
+pub fn mark_rows(review: &mut Review, ui: &mut Ui, shape: Shape) -> Option<f64> {
+    let duration = review.clip.duration;
+    let marks = &mut review.edit.marks;
+    ui.horizontal(|ui| review.marker.look(ui, marks));
+    ui.horizontal(|ui| review.marker.content(ui, marks, shape));
+    let now = review.preview.time();
+    let mark = review.marker.selected.and_then(|i| marks.get_mut(i))?;
+    let mut show = None;
+    ui.horizontal(|ui| {
+        row_label(ui, t("Shown"));
+        let mut timed = mark.when.is_some();
+        segmented(ui, &mut timed, &[(false, t("Whole clip")), (true, t("From–to"))], true);
+        if timed != mark.when.is_some() {
+            // Three seconds from the frame that is shown, or the last ones.
+            let start = now.min((duration - 3.0).max(0.0));
+            mark.when = timed.then_some((start, (start + 3.0).min(duration)));
+        }
+    });
+    if let Some((mut start, mut end)) = mark.when {
+        ui.horizontal(|ui| {
+            row_label(ui, t("Time"));
+            let frame = 1.0 / f64::from(review.clip.fps.max(1));
+            if time_field(ui, &mut start, 0.0..=(end - frame).max(0.0)) {
+                show = Some(start);
+            }
+            ui.label(mono("–", 12.0, DIM));
+            if time_field(ui, &mut end, (start + frame).min(duration)..=duration) {
+                show = Some((end - frame).max(start));
+            }
+            mark.when = Some((start, end));
+        });
+    }
+    show
+}
+
+/// A moment of the clip, to drag or to type in seconds.
+fn time_field(ui: &mut Ui, secs: &mut f64, range: std::ops::RangeInclusive<f64>) -> bool {
+    let field = egui::DragValue::new(secs)
+        .range(range)
+        .speed(0.03)
+        .update_while_editing(false)
+        .custom_formatter(|v, _| fmt_precise(v))
+        .custom_parser(parse_time);
+    ui.add(field).on_hover_text(t("Drag to change, or click and type")).changed()
+}
+
+/// `1:02.5`, `62.5` or, as in German, with a comma.
+fn parse_time(text: &str) -> Option<f64> {
+    let text = text.trim().replace(',', ".");
+    let (minutes, secs) = text.split_once(':').unwrap_or(("0", &text));
+    let secs: f64 = secs.trim().parse().ok().filter(|s| *s >= 0.0)?;
+    let minutes: u32 = minutes.trim().parse().ok()?;
+    Some(f64::from(minutes) * 60.0 + secs).filter(|v| v.is_finite())
+}
+
 /// Reminder of what is on while the Advanced panels are out of sight.
 pub fn active(app: &ClipForgeApp) -> String {
     let editing = matches!(app.phase, Phase::Review(_) | Phase::Exporting(..));
@@ -282,4 +358,19 @@ pub fn active(app: &ClipForgeApp) -> String {
         (app.sleep_after, t("sleep after saving")),
     ];
     on.iter().filter(|(on, _)| *on).map(|(_, name)| format!("{name} · ")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_can_be_typed_in_the_usual_ways() {
+        for (text, secs) in [("1:02.5", 62.5), ("62,5", 62.5), (" 3 ", 3.0), ("00:04,20", 4.2)] {
+            assert_eq!(parse_time(text), Some(secs), "{text}");
+        }
+        for text in ["", "a", "-3", "1:-2", "inf"] {
+            assert_eq!(parse_time(text), None, "{text}");
+        }
+    }
 }

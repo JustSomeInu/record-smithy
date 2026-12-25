@@ -22,7 +22,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
 egui = "0.38.0"
 gifski = { version = "1.34.0", default-features = false, features = ["gifsicle"] }
 hound = "3.5.1"
-image = { version = "0.25.10", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 imgref = "1.11"
 rfd = "0.18.0"
 rgb = "0.8.50"

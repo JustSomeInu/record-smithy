@@ -27,6 +27,7 @@ use crate::encoder::{self, Edit, OutputFormat, Quality, RecordedClip};
 use crate::finish::{self, SleepStep, SleepTimer};
 use crate::hotkeys::{Action, Hotkeys};
 use crate::i18n::{self, key, num, t, tf};
+use crate::marks::{Marker, Shape};
 use crate::preview::Preview;
 use crate::settings::Options;
 use crate::undo::Undo;
@@ -112,6 +113,7 @@ pub enum EditTool {
     #[default]
     Crop,
     Hide,
+    Mark(Shape),
 }
 
 pub struct Review {
@@ -123,6 +125,7 @@ pub struct Review {
     pub selected: Option<usize>,
     /// The cut piece last touched, as an index into `edit.cuts`.
     pub cut: Option<usize>,
+    pub marker: Marker,
     pub history: Undo<Edit>,
 }
 
@@ -563,6 +566,7 @@ impl ClipForgeApp {
                                 tool: EditTool::default(),
                                 selected: None,
                                 cut: None,
+                                marker: Marker::default(),
                             });
                             match done.warning {
                                 Some(w) => self.error(w),
