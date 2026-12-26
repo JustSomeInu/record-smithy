@@ -2,6 +2,8 @@
 
 **Record the screen, a window or a region, as MP4 or GIF.** For macOS, Windows and Linux, in English and German.
 
+English · [Deutsch](README.de.md)
+
 ![Record Smithy](assets/screenshot.webp)
 
 ## What it does
@@ -114,6 +116,41 @@ Applications, or swap the `.AppImage`. Settings are kept.
 4. Trim the ends, crop or change the speed if you like, and save.
 5. **Copy clip** puts the finished file on the clipboard, ready to paste into a chat.
 
+## Settings explained
+
+### Always shown
+
+| Setting | What it means |
+| --- | --- |
+| Capture Monitor, Capture Window, Region | What to record: a whole screen, one window, or an area you draw. |
+| Mic, Mic input | Records the microphone, and which one. The bar shows how loud it is. |
+| Sys Audio, Source | Records what the computer plays: everything, or only one app. |
+| Format | **MP4** for normal videos with sound. **GIF** for short loops: no sound, at most 1280 pixels wide and 30 frames per second. |
+| Frame rate | **30** suits most things. **60** is smoother for games and makes larger files. |
+| Quality | **Standard** suits nearly everything. **High** keeps fast movement sharp and needs about twice the space. |
+| Delay | Waits 3, 5 or 10 seconds after you press Record or Screenshot. Off at first. |
+
+### After recording
+
+| Setting | What it means |
+| --- | --- |
+| Start, End | Cut off what you do not need at either end. |
+| Cut out a piece | Removes something from the middle. |
+| Crop | Keeps only part of the picture, by dragging or with numbers. |
+| Speed | From half speed (0.5x) to four times as fast (4x). |
+| Hide (Advanced) | **Blur** or **Black** over an area, for the whole clip. |
+| Arrow, Box, Text (Advanced) | Color, size and whether it shows for the **whole clip** or **from–to** two times. |
+
+### Advanced
+
+| Setting | What it means |
+| --- | --- |
+| Mouse clicks | Draws a ring around each click in the recording. |
+| Camera | Shows a webcam in a corner of your choice, in size S, M or L. |
+| Hotkeys | Keys for start and stop, pause and screenshot that also work in other apps. Click a key to change it. |
+| When finished | Play a sound, open the folder, or put the computer to sleep after saving. |
+| New versions | Asks GitHub once per start whether there is a newer version. On at first. |
+
 ## Privacy
 
 Recordings stay on the computer; nothing is uploaded. Once per start the app asks GitHub whether there is a newer version. This can be turned off, and nothing is installed by itself.
@@ -147,7 +184,7 @@ Every package is checked against the 200 MB size budget.
 Set the version in `Cargo.toml`, commit, and push the tag `v<version>`.
 `.github/workflows/release.yml` stops if the two do not match. It builds the three files into a draft,
 adds `SHA256SUMS.txt` and publishes the release once every build has succeeded. Started by hand,
-the workflow only builds and keeps the files for a few days, without a release.
+the workflow only builds and tests; it keeps nothing.
 
 ### How it works
 
