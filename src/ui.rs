@@ -434,16 +434,9 @@ fn copy_label(path: &std::path::Path) -> &'static str {
     if picture { t("Copy file") } else { t("Copy clip") }
 }
 
-fn is_mp4(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-}
-
-/// Hands an MP4 to another app of the suite; nothing is shown when none is installed.
+/// Hands a clip or screenshot to another app of the suite; nothing is shown when none is installed.
 fn send_button(app: &ClipForgeApp, ui: &mut Ui, ctx: &egui::Context, path: &std::path::Path) {
-    if !is_mp4(path) {
-        return;
-    }
-    match app.targets.as_slice() {
+    match app.targets_for(path).as_slice() {
         [] => {}
         [one] => {
             if ui.add(btn(&tf("Send to {}", &[&one.name]))).clicked() {
@@ -611,7 +604,7 @@ fn recent_clips(app: &mut ClipForgeApp, ui: &mut Ui) {
                             if ui.add(btn(t("Back"))).clicked() {
                                 ui.data_mut(|d| d.remove::<usize>(sending));
                             }
-                            for t in app.targets.iter().rev() {
+                            for t in app.targets_for(path).iter().rev() {
                                 if ui.add(btn(&t.name)).clicked() {
                                     app.send_clip(&ctx, path.clone(), t);
                                     ui.data_mut(|d| d.remove::<usize>(sending));
@@ -627,9 +620,9 @@ fn recent_clips(app: &mut ClipForgeApp, ui: &mut Ui) {
                             ui.close();
                         }
                         if !missing {
-                            if app.targets.len() < 2 {
+                            if app.targets_for(path).len() < 2 {
                                 send_button(app, ui, &ctx, path);
-                            } else if is_mp4(path) && ui.add(btn(t("Send to…"))).clicked() {
+                            } else if ui.add(btn(t("Send to…"))).clicked() {
                                 ui.data_mut(|d| d.insert_temp(sending, i));
                             }
                             if ui.add(btn(copy_label(path))).on_hover_text(t(COPY_TIP)).clicked() {

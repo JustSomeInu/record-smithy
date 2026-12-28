@@ -98,7 +98,7 @@ die `.AppImage` austauschen. Einstellungen bleiben erhalten.
 - **Wayland (Linux):** Mausklicks lassen sich dort nicht zeigen, und das Fenster geht bei Screenshots nicht von selbst aus dem Weg. Mit einem **Vorlauf** lässt es sich vorher verkleinern. Tastenkürzel muss der Desktop unterstützen.
 - **Tastenkürzel:** Anfangs `Strg+Alt+R` für Start und Stopp, `Strg+Alt+P` für Pause und `Strg+Alt+S` für Screenshots. Solange sie aus sind, ist nichts belegt.
 - **Kamera:** Sie ist nur während der Aufnahme an. Fehlt sie, läuft die Aufnahme ohne sie weiter.
-- **Senden an:** Eine gespeicherte MP4 öffnet mit einem Klick in Cut Smithy oder Shrink Smithy, wenn diese installiert sind und schon einmal geöffnet wurden.
+- **Senden an:** Eine gespeicherte MP4 öffnet mit einem Klick in Cut Smithy oder Shrink Smithy, ein Screenshot in Image Smithy oder PDF Smithy, wenn diese installiert sind und schon einmal geöffnet wurden.
 - **Sprache:** Oben rechts: Englisch, Deutsch oder **Automatisch** nach dem System.
 
 ## Datenschutz
