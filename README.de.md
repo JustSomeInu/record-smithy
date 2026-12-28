@@ -10,6 +10,7 @@
 
 - Nimmt einen ganzen Monitor, ein einzelnes Fenster oder einen gezogenen Bereich auf, mit 30 oder 60 Bildern pro Sekunde.
 - Macht **Screenshots** derselben Quelle, mit Pfeilen, Rahmen, Text und verdeckten Stellen, als PNG oder JPEG.
+- **Text kopieren** holt die Wörter aus einem Screenshot, bereit zum Einfügen. Beim ersten Mal wird die Texterkennung geladen (10 MB).
 - Nimmt Mikrofon und Systemton auf, auf Wunsch nur den Ton einer einzigen App.
 - Danach: Enden kürzen, Stücke aus der Mitte schneiden, Ausschnitt wählen, Tempo ändern, mit Vorschau.
 - **Clip kopieren** legt die fertige Datei in die Zwischenablage, bereit für einen Chat.
@@ -102,7 +103,8 @@ die `.AppImage` austauschen. Einstellungen bleiben erhalten.
 
 ## Datenschutz
 
-Aufnahmen bleiben auf dem Computer, nichts wird hochgeladen. Einmal pro Start fragt die App GitHub nach einer neuen
+Aufnahmen bleiben auf dem Computer, nichts wird hochgeladen. Auch **Text kopieren** liest das Bild auf dem Computer;
+nur die Texterkennung selbst wird einmal geladen, beim ersten Klick. Einmal pro Start fragt die App GitHub nach einer neuen
 Version. Das lässt sich abschalten, und nichts wird von selbst installiert. **Fehlerbericht kopieren** legt die
 Einzelheiten eines Fehlers in die Zwischenablage; gesendet wird nichts.
 

@@ -32,11 +32,20 @@ use crate::preview::Preview;
 use crate::settings::Options;
 use crate::undo::Undo;
 use crate::shot::{Shot, Taken};
-use crate::{clipboard, ffmpeg, recent, report, settings, suite, ui};
+use crate::{clipboard, ffmpeg, ocr, recent, report, settings, suite, ui};
 
 /// This app's name among the apps of the suite, and the ones it hands clips to.
 const SUITE_ID: &str = "clip-forge";
 const SEND_TO: [&str; 2] = ["cut-forge", "handbrake-gui"];
+
+/// What the worker that reads the text of a screenshot has to tell.
+enum Reading {
+    /// How much of the text recognition is downloaded, in percent.
+    Loading(u64),
+    Started,
+    /// The number of lines that were copied.
+    Done(Result<usize>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -216,6 +225,8 @@ pub struct ClipForgeApp {
     last_dir: Option<PathBuf>,
     /// Outcomes of opening, copying or sending a clip.
     notes: (Sender<Result<String>>, Receiver<Result<String>>),
+    /// The text of a screenshot is being read.
+    reading: Option<Receiver<Reading>>,
     /// The clip saved last, until it is put away or a new recording starts.
     pub saved: Option<PathBuf>,
     /// Installed apps an MP4 can be sent to.
@@ -295,6 +306,7 @@ impl ClipForgeApp {
             sizes_rx: None,
             last_dir,
             notes: unbounded(),
+            reading: None,
             saved: None,
             targets: Vec::new(),
             targets_rx: None,
@@ -432,6 +444,30 @@ impl ClipForgeApp {
             Ok(Ok(note)) => self.ok(note),
             Ok(Err(e)) => self.error(e),
             Err(_) => {}
+        }
+        self.poll_reading();
+    }
+
+    fn poll_reading(&mut self) {
+        while let Some(rx) = &self.reading {
+            match rx.try_recv() {
+                Ok(Reading::Loading(percent)) => self.info(format!("Downloading the text recognition, only this once… {percent}%")),
+                Ok(Reading::Started) => self.info("Reading the text…"),
+                Ok(Reading::Done(result)) => {
+                    self.reading = None;
+                    match result {
+                        Ok(0) => self.info("No text found in the picture"),
+                        Ok(1) => self.ok("Text copied (1 line)"),
+                        Ok(lines) => self.ok(format!("Text copied ({lines} lines)")),
+                        Err(e) => self.error(e),
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.reading = None;
+                    self.error(anyhow!("The text could not be read"));
+                }
+            }
         }
     }
 
@@ -1066,6 +1102,44 @@ impl ClipForgeApp {
             clipboard::copy_image(&edit.apply(&taken))?;
             Ok(t("Picture copied").into())
         });
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Put the text of the screenshot on the clipboard, after loading what reads it if need be.
+    pub fn copy_shot_text(&mut self, ctx: &egui::Context) {
+        let Phase::Shot(shot) = &self.phase else { return };
+        let (taken, edit) = (shot.taken.clone(), shot.edit.clone());
+        let (tx, rx) = unbounded();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let tell = |news| {
+                let _ = tx.send(news);
+                ctx.request_repaint();
+            };
+            let read = || -> Result<usize> {
+                if !ocr::ready() {
+                    let mut shown = None;
+                    ocr::download(|done, all| {
+                        let percent = done * 100 / all.max(1);
+                        if shown.replace(percent) != Some(percent) {
+                            tell(Reading::Loading(percent));
+                        }
+                    })?;
+                }
+                tell(Reading::Started);
+                let text = ocr::read(&edit.to_read(&taken).into())?;
+                if !text.is_empty() {
+                    clipboard::copy_text(&text)?;
+                }
+                Ok(text.lines().count())
+            };
+            let done = read();
+            tell(Reading::Done(done));
+        });
+        self.reading = Some(rx);
     }
 
     pub fn save_shot(&mut self, ctx: &egui::Context) {

@@ -16,6 +16,7 @@ mod german;
 mod hotkeys;
 mod i18n;
 mod marks;
+mod ocr;
 mod preview;
 mod recent;
 mod report;
