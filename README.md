@@ -37,8 +37,8 @@ English · [Deutsch](README.de.md)
   or a folder.
 - **Recent**: the last six saved clips and screenshots, to open, copy or show in the file manager. The save
   dialog starts in the folder used last.
-- **Send to**: with Cut Smithy or Shrink Smithy installed, a saved MP4 opens there with one click.
-  Each app is offered once it has been started at least once.
+- **Send to**: with Cut Smithy or Shrink Smithy installed, a saved MP4 opens there with one click, and
+  a screenshot in Image Smithy or PDF Smithy. Each app is offered once it has been started at least once.
 - **Clip preview**: after recording, the trim panel shows the clip itself, with a filmstrip behind
   the trim bar and the exact start or end frame while you drag. Step either end one frame at a time,
   or play the kept part (silent) before saving.

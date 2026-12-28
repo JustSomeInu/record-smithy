@@ -34,9 +34,21 @@ use crate::undo::Undo;
 use crate::shot::{Shot, Taken};
 use crate::{clipboard, ffmpeg, recent, report, settings, suite, ui};
 
-/// This app's name among the apps of the suite, and the ones it hands clips to.
+/// This app's name among the apps of the suite, and the ones it hands clips and screenshots to.
 const SUITE_ID: &str = "clip-forge";
-const SEND_TO: [&str; 2] = ["cut-forge", "handbrake-gui"];
+const CLIPS_TO: [&str; 2] = ["cut-forge", "handbrake-gui"];
+const SHOTS_TO: [&str; 2] = ["img-forge", "pdf-anvil"];
+
+/// Those of `apps` that are meant for a saved file and open it.
+fn meant_for(apps: &[suite::Entry], file: &Path) -> Vec<suite::Entry> {
+    let kind = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    let wanted: &[&str] = match kind.as_str() {
+        "mp4" => &CLIPS_TO,
+        "png" | "jpg" => &SHOTS_TO,
+        _ => return Vec::new(),
+    };
+    apps.iter().filter(|a| wanted.contains(&a.id.as_str()) && a.opens.contains(&kind)).cloned().collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
@@ -219,7 +231,7 @@ pub struct ClipForgeApp {
     /// The clip saved last, until it is put away or a new recording starts.
     pub saved: Option<PathBuf>,
     /// Installed apps an MP4 can be sent to.
-    pub targets: Vec<suite::Entry>,
+    targets: Vec<suite::Entry>,
     targets_rx: Option<Receiver<Vec<suite::Entry>>>,
 
     pub options: Options,
@@ -641,6 +653,7 @@ impl ClipForgeApp {
             Phase::ShotSaving(shot, rx) => match rx.try_recv() {
                 Ok(Ok(Some(path))) => {
                     self.remember_clip(&path);
+                    self.refresh_targets(ctx);
                     self.ok("Saved");
                     self.saved = Some(path);
                 }
@@ -905,21 +918,24 @@ impl ClipForgeApp {
         });
     }
 
-    /// Look which apps can take a clip, off the GUI thread.
+    /// The installed apps a saved file can be sent to.
+    pub fn targets_for(&self, file: &Path) -> Vec<suite::Entry> {
+        meant_for(&self.targets, file)
+    }
+
+    /// Look which apps are installed, off the GUI thread.
     fn refresh_targets(&mut self, ctx: &egui::Context) {
         let Some(dir) = settings::suite_dir() else { return };
         let (tx, rx) = bounded(1);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let mut found = suite::targets(&dir, SUITE_ID, &["clip.mp4".into()]);
-            found.retain(|e| SEND_TO.contains(&e.id.as_str()));
-            let _ = tx.send(found);
+            let _ = tx.send(suite::installed(&dir));
             ctx.request_repaint();
         });
         self.targets_rx = Some(rx);
     }
 
-    /// Open one of the saved clips in another app of the suite.
+    /// Open one of the saved files in another app of the suite.
     pub fn send_clip(&self, ctx: &egui::Context, path: PathBuf, target: &suite::Entry) {
         let Some(dir) = settings::suite_dir().filter(|_| self.recent.contains(&path)) else { return };
         let (id, name) = (target.id.clone(), target.name.clone());
@@ -1604,6 +1620,28 @@ pub fn fmt_clock(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_files_go_to_the_apps_meant_for_their_kind() {
+        let app = |id: &str, opens: &[&str]| suite::Entry {
+            id: id.into(),
+            name: id.into(),
+            path: "/x".into(),
+            opens: opens.iter().map(|e| e.to_string()).collect(),
+            version: String::new(),
+        };
+        let apps = [
+            app("audio-editor", &["mp4", "mp3"]),
+            app("cut-forge", &["mp4"]),
+            app("img-forge", &["png", "jpg", "gif"]),
+            app("pdf-anvil", &["png", "pdf"]),
+        ];
+        let ids = |file: &str| meant_for(&apps, Path::new(file)).into_iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids("/v/a.MP4"), ["cut-forge"]);
+        assert_eq!(ids("/v/a.png"), ["img-forge", "pdf-anvil"]);
+        assert_eq!(ids("/v/a.jpg"), ["img-forge"], "the other one does not open it");
+        assert!(ids("/v/a.gif").is_empty() && ids("/v/a").is_empty());
+    }
 
     #[test]
     fn clock_format() {
