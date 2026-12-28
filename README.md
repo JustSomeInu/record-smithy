@@ -16,6 +16,9 @@ English · [Deutsch](README.de.md)
 - **Screenshot**: takes a picture of the same monitor, window or region. The window moves out of the way for
   it (not on Wayland, where it can be minimized during the **Delay**). Then add arrows, boxes and text, hide
   something for good, crop, and save as PNG or JPEG or copy the picture.
+- **Copy text**: takes the words out of a screenshot, ready to paste. It reads English, German and other
+  languages in Latin letters, keeps columns in order and puts tabs between the cells of a table. Hidden and
+  cropped parts are left out. The first time, the text recognition is downloaded (10 MB, shared by the Smithy apps).
 - **Mic** toggle with a live RMS level meter and input device picker, plus **Sys Audio** for desktop
   audio (loopback on Windows and macOS, the PulseAudio/PipeWire monitor source on Linux). Both
   tracks are mixed into the MP4.
@@ -153,7 +156,7 @@ Applications, or swap the `.AppImage`. Settings are kept.
 
 ## Privacy
 
-Recordings stay on the computer; nothing is uploaded. Once per start the app asks GitHub whether there is a newer version. This can be turned off, and nothing is installed by itself.
+Recordings stay on the computer; nothing is uploaded. **Copy text** also reads the picture on the computer; only the text recognition itself is downloaded, once, when the button is first used. Once per start the app asks GitHub whether there is a newer version. This can be turned off, and nothing is installed by itself.
 
 ## For developers
 
@@ -205,3 +208,5 @@ later. It comes without any warranty. Together with gifski, which it contains, t
 ## Third-party parts
 
 The bundled `ffmpeg` builds are GPL-licensed, see <https://ffmpeg.org/legal.html>. GIFs are made with [gifski](https://gif.ski), licensed under the AGPL, version 3 or later.
+
+The models behind **Copy text** are downloaded once, on first use, and are not part of the app: `ocrs` text detection (https://github.com/robertknight/ocrs) and PaddleOCR PP-OCRv5 Latin recognition (https://github.com/PaddlePaddle/PaddleOCR, Apache License 2.0, ONNX version from https://huggingface.co/monkt/paddleocr-onnx).

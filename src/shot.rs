@@ -40,6 +40,12 @@ impl ShotEdit {
             None => picture,
         }
     }
+
+    /// The part of the picture to read text from: what is hidden stays hidden, but arrows and
+    /// boxes would only be in the way.
+    pub fn to_read(&self, taken: &RgbaImage) -> RgbaImage {
+        Self { marks: Vec::new(), ..self.clone() }.apply(taken)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,12 +273,14 @@ fn color_image(picture: &RgbaImage) -> egui::ColorImage {
 enum Press {
     Save,
     Copy,
+    CopyText,
     Discard,
 }
 
 /// The editor, in place of the recording panels.
 pub fn shot_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
     let saving = matches!(app.phase, Phase::ShotSaving(..));
+    let reading = app.is_reading();
     let (Phase::Shot(shot) | Phase::ShotSaving(shot, _)) = &mut app.phase else { return };
     let mut press = None;
     let (w, h) = shot.edit.crop.map_or(shot.taken.dimensions(), |c| (c.width, c.height));
@@ -295,10 +303,15 @@ pub fn shot_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
                     if copy.on_hover_text(t("Copy the picture, to paste it into a chat or a document")).clicked() {
                         press = Some(Press::Copy);
                     }
+                    let text = ui.add_enabled(!reading, btn(t("Copy text")));
+                    let tip = t("Copy the words in the picture. The first time, the text recognition is downloaded (10 MB). The picture stays on this computer.");
+                    if text.on_hover_text(tip).clicked() {
+                        press = Some(Press::CopyText);
+                    }
                     if ui.add(btn(t("Discard"))).clicked() {
                         press = Some(Press::Discard);
                     }
-                    if saving {
+                    if saving || reading {
                         ui.spinner();
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -316,6 +329,7 @@ pub fn shot_panel(app: &mut ClipForgeApp, ui: &mut Ui, ctx: &egui::Context) {
     match press {
         Some(Press::Save) => app.save_shot(ctx),
         Some(Press::Copy) => app.copy_shot(ctx),
+        Some(Press::CopyText) => app.copy_shot_text(ctx),
         Some(Press::Discard) => app.discard(),
         None => {}
     }
@@ -354,6 +368,10 @@ mod tests {
         assert_eq!(done.get_pixel(60, 60).0, green, "the left side of the box");
         assert_eq!(done.get_pixel(110, 60).0, [90, 90, 90, 255]);
         assert_eq!(ShotEdit::default().apply(&taken), taken);
+
+        let read = edit().to_read(&taken);
+        assert_eq!((read.dimensions(), read.get_pixel(0, 0).0), ((200, 121), [0, 0, 0, 255]), "still hidden");
+        assert_eq!(read.get_pixel(60, 60).0, [90, 90, 90, 255], "no box in the way");
     }
 
     #[test]
